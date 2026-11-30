@@ -341,6 +341,70 @@ async def test_duplicating_a_product_from_before_the_sheet(
     assert copy["color_names"] == [] and copy["image_urls"] == []
 
 
+async def test_duplicate_leaves_the_sources_translations_and_meta_behind(
+    client: AsyncClient, admin_user: User, db_session: AsyncSession, grid
+):
+    """2026-11-30: copies went live with the source's reviewed English/Arabic
+    ("1 kg" on a 20 kg coal), which auto_translate never rewrites. A copy
+    starts with none, so its own are drafted from its Turkish."""
+    source = await _save(
+        client,
+        admin_user,
+        _sheet(
+            f"GT-{grid['suffix']}",
+            f"Kömür 1 Kg {grid['suffix']}",
+            price="100.00",
+            stock=3,
+            meta_title="Kömür 1 Kg — kaynağın kendi başlığı",
+            meta_description="Kaynağın kendi açıklaması, kopyaya ait değil.",
+            translations={
+                "en": {"name": "Charcoal 1 kg", "meta_title": "Charcoal 1 kg"},
+                "ar": {"name": "فحم 1 كغ", "meta_title": "فحم 1 كغ"},
+            },
+        ),
+    )
+    stored = await db_session.scalar(select(Product.translations).where(Product.id == uuid.UUID(source["id"])))
+    assert stored["en"]["name"] == "Charcoal 1 kg" and "draft" not in stored["en"]  # reviewed on the source
+
+    resp = await client.post(
+        "/api/v1/admin/products/duplicate", headers=auth_header(admin_user), json={"product_ids": [source["id"]]}
+    )
+    assert resp.status_code == 201, resp.text
+    copy_id = uuid.UUID(resp.json()[0]["id"])
+    db_session.expire_all()
+    copy = await db_session.get(Product, copy_id)
+    assert not copy.translations  # nothing reviewed carried over: auto_translate drafts its own
+    assert copy.meta_title is None and copy.meta_description is None
+    # The source keeps its own.
+    source_row = await db_session.get(Product, uuid.UUID(source["id"]))
+    assert source_row.translations["en"]["name"] == "Charcoal 1 kg"
+    assert source_row.meta_title == "Kömür 1 Kg — kaynağın kendi başlığı"
+
+
+async def test_duplicate_carries_only_the_central_stock_row(
+    client: AsyncClient, admin_user: User, db_session: AsyncSession, grid
+):
+    """The retired Kafe/Toptan/Bayi quota rows a source may still hold never travel."""
+    source = await _save(client, admin_user, _sheet(f"GS-{grid['suffix']}", f"Stoklu {grid['suffix']}", price="50.00", stock=4))
+    variant_id = uuid.UUID(source["variant_id"])
+    for kind in (WarehouseType.B2B_STOCK, WarehouseType.CAFE_STOCK, WarehouseType.DEALER_STOCK):
+        db_session.add(Inventory(variant_id=variant_id, warehouse_type=kind, quantity=30))
+    await db_session.commit()
+
+    resp = await client.post(
+        "/api/v1/admin/products/duplicate", headers=auth_header(admin_user), json={"product_ids": [source["id"]]}
+    )
+    assert resp.status_code == 201, resp.text
+    copy = (await client.get(f"/api/v1/admin/products/{resp.json()[0]['id']}/sheet", headers=auth_header(admin_user))).json()
+    rows = {
+        i.warehouse_type: i.quantity
+        for i in (
+            await db_session.execute(select(Inventory).where(Inventory.variant_id == uuid.UUID(copy["variant_id"])))
+        ).scalars()
+    }
+    assert rows == {WarehouseType.RETAIL_STOCK: 4}
+
+
 async def test_duplicating_twice_keeps_finding_a_free_code(client: AsyncClient, admin_user: User, grid):
     ids = {"product_ids": [grid["a"]["id"]]}
     first = (await client.post("/api/v1/admin/products/duplicate", headers=auth_header(admin_user), json=ids)).json()

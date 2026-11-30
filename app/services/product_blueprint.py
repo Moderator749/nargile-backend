@@ -638,11 +638,34 @@ async def duplicate(db: AsyncSession, product: Product, segments: dict[int, Segm
     everything the sheet carries — quotas, the whole price matrix, the rules, the
     Fırsat block with its sale row, the gallery and the cross-sells — and cannot
     drift from what saving the form would have produced.
+
+    What describes the source product in words written for it alone is left
+    behind: its English and Arabic translations and its own meta title and
+    description. A copy is made to become a sibling (another size, weight or
+    colour), and the reviewed translations it used to carry were never
+    rewritten (auto_translate leaves reviewed text alone), so 108 copies went
+    live saying the source's size, weight or code (2026-11-30). Without them
+    auto_translate drafts the copy's own from its Turkish, and keeps redrafting
+    while the admin edits it, until someone reviews them in "Çeviriler"; the
+    storefront generates the meta from the copy's own name meanwhile.
+    Stock is written by `save` as the central pool only (`sync_stock`), so the
+    retired per-segment quota rows a source may still hold never travel either.
     """
     sheet = read(product, segments)
     payload = ProductSheetWrite(
         **sheet.model_dump(
-            exclude={"id", "variant_id", "sku", "stock_total", "related_products", "weight_kg", "variants"}
+            exclude={
+                "id",
+                "variant_id",
+                "sku",
+                "stock_total",
+                "related_products",
+                "weight_kg",
+                "variants",
+                "translations",
+                "meta_title",
+                "meta_description",
+            }
         ),
         # The copy's colours are its own rows, so they carry the source's stock but
         # none of its ids or codes — those would point the save back at the source.
