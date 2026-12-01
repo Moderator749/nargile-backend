@@ -3,6 +3,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import and_, case, func, or_, select
@@ -855,6 +856,11 @@ async def list_flash_sale_products(
 # stock — it is not a sale.
 SOLD_STATUSES = PAID_STATUSES
 
+# "Çok Satanlar" counts from here on (2026-12-01 00:00 Europe/Istanbul, the
+# owner's reset): an order placed earlier is not in the ranking. The orders
+# themselves are untouched — the dashboard and the reports still count them all.
+BESTSELLERS_SINCE = datetime(2026, 12, 1, tzinfo=ZoneInfo("Europe/Istanbul"))
+
 
 @router.get("/bestsellers", response_model=list[CatalogProductRead])
 async def list_bestsellers(
@@ -863,8 +869,10 @@ async def list_bestsellers(
     user: User | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """The homepage's "Çok Satanlar": published products by the quantity sold,
-    every colour counted together, the most first.
+    """The homepage's "Çok Satanlar": published products by the quantity sold
+    on orders placed since `BESTSELLERS_SINCE`, every colour counted together,
+    the most first. Read live from the orders: an order counts once it is
+    approved, and stops counting if it is cancelled or returned.
 
     Only products that have sold are listed; a list shorter than asked for is
     the caller's to top up (the homepage fills it from its featured category).
@@ -873,7 +881,7 @@ async def list_bestsellers(
         select(ProductVariant.product_id, func.sum(OrderItem.quantity).label("sold"))
         .join(OrderItem, OrderItem.variant_id == ProductVariant.id)
         .join(Order, Order.id == OrderItem.order_id)
-        .where(Order.status.in_(SOLD_STATUSES), Order.counts_as_sale())
+        .where(Order.status.in_(SOLD_STATUSES), Order.counts_as_sale(), Order.created_at >= BESTSELLERS_SINCE)
         .group_by(ProductVariant.product_id)
         .subquery()
     )

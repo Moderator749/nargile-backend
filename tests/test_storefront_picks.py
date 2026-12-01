@@ -131,6 +131,38 @@ async def test_bestsellers_count_only_approved_or_shipped_orders(client: AsyncCl
     assert str(products[0].id) not in await _ids(client, "/bestsellers", limit=50)
 
 
+async def test_bestsellers_count_only_orders_placed_since_the_reset(client: AsyncClient, db_session: AsyncSession, picks):
+    """The 2026-12-01 reset: an order placed before it is not in the ranking
+    (and is still there, untouched); one placed at or after it is."""
+    from app.api.v1.products import BESTSELLERS_SINCE
+    from sqlalchemy import select, update
+
+    assert BESTSELLERS_SINCE.isoformat() == "2026-12-01T00:00:00+03:00"
+    products, variants, sell = picks
+    a, b, *_ = products
+    await sell([(variants[a.id][0], 10 * BIG)])
+    await sell([(variants[b.id][0], BIG)])
+    by_product = {
+        pid: oid
+        for oid, pid in (
+            await db_session.execute(
+                select(OrderItem.order_id, ProductVariant.product_id)
+                .join(ProductVariant, ProductVariant.id == OrderItem.variant_id)
+                .where(ProductVariant.product_id.in_([a.id, b.id]))
+            )
+        ).all()
+    }
+    await db_session.execute(
+        update(Order).where(Order.id == by_product[a.id]).values(created_at=BESTSELLERS_SINCE - timedelta(seconds=1))
+    )
+    await db_session.execute(update(Order).where(Order.id == by_product[b.id]).values(created_at=BESTSELLERS_SINCE))
+    await db_session.commit()
+    ranked = await _ids(client, "/bestsellers", limit=50)
+    assert str(a.id) not in ranked and str(b.id) in ranked
+    # the earlier order is still there
+    assert (await db_session.execute(select(Order.id).where(Order.id == by_product[a.id]))).scalar_one()
+
+
 async def test_bestsellers_leave_out_quotes_and_unpublished_products(
     client: AsyncClient, db_session: AsyncSession, picks
 ):
