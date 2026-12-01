@@ -302,7 +302,9 @@ async def translate(kind: str, row_id: Any, factory: async_sessionmaker | None =
             current = dict(row.translations or {})
             for lang in list(written):
                 if lang in needed(current, mark):
-                    current[lang] = {**written[lang], "source": mark}
+                    # A closing passage written for the language stays with it.
+                    kept = {k: v for k, v in (current.get(lang) or {}).items() if k in ("seo_title", "seo_text")}
+                    current[lang] = {**kept, **written[lang], "source": mark}
                 else:
                     written.pop(lang)
             if written:

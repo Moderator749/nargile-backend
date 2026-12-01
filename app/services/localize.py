@@ -48,4 +48,9 @@ def category_view(view: Any, translations: dict | None, lang: str | None) -> Any
     if t is not None:
         view.name = t["name"]
         view.description = t.get("description") or view.description
+    if lang in TRANSLATED_LOCALES:
+        # The closing passage is the language's own or none: Turkish prose is
+        # never put at the foot of an English or Arabic page.
+        view.seo_title = (t or {}).get("seo_title")
+        view.seo_text = (t or {}).get("seo_text")
     return view

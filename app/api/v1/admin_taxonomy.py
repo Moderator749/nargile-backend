@@ -109,7 +109,16 @@ async def _apply_category(db: AsyncSession, category: Category, payload: Categor
         if field in payload.model_fields_set:
             setattr(category, field, getattr(payload, field))
     if "translations" in payload.model_fields_set:
-        category.translations = i18n.stored(payload.translations)
+        kept = category.translations or {}
+        new = i18n.stored(payload.translations)
+        # A language's closing passage the save did not send (the panel's form
+        # edits only the name and the introduction) stays as stored.
+        for locale, sent in (payload.translations or {}).items():
+            for field in ("seo_title", "seo_text"):
+                old = (kept.get(locale) or {}).get(field)
+                if field not in sent.model_fields_set and old:
+                    new[locale][field] = old
+        category.translations = new
 
 
 @router.get("/categories", response_model=list[AdminCategoryRead])

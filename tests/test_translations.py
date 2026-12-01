@@ -101,7 +101,7 @@ async def test_a_category_takes_translations(client: AsyncClient, admin_user: Us
     }
     saved = await client.put(f"/api/v1/admin/categories/{cid}", headers=h, json=body)
     assert saved.status_code == 200, saved.text
-    assert saved.json()["translations"]["ar"] == {"name": "منظمات حرارة الشيشة", "description": None, "draft": False, "source": None}
+    assert saved.json()["translations"]["ar"] == {"name": "منظمات حرارة الشيشة", "description": None, "seo_title": None, "seo_text": None, "draft": False, "source": None}
 
     turkish = next(c for c in (await client.get("/api/v1/categories")).json() if c["id"] == cid)
     english = next(c for c in (await client.get("/api/v1/categories", params={"lang": "en"})).json() if c["id"] == cid)
@@ -109,6 +109,44 @@ async def test_a_category_takes_translations(client: AsyncClient, admin_user: Us
     assert (english["name"], english["description"]) == ("Heat Management Devices", "<p>Keep the coal at the right heat.</p>")
     arabic = (await client.get(f"/api/v1/categories/by-slug/{slug}", params={"lang": "ar"})).json()
     assert arabic["name"] == "منظمات حرارة الشيشة"
+    await db_session.delete(await db_session.get(Category, cid))
+    await db_session.commit()
+
+
+async def test_a_category_closing_passage_is_each_language_own_and_survives_a_panel_save(
+    client: AsyncClient, admin_user: User, db_session: AsyncSession
+):
+    h = auth_header(admin_user)
+    slug = f"kapanis-{uuid.uuid4().hex[:6]}"
+    body = {
+        "name": "Kapanış Test", "slug": slug, "seo_title": "Türkçe başlık", "seo_text": "<p>Türkçe metin.</p>",
+        "translations": {
+            "en": {"name": "Closing Test", "seo_title": "English heading", "seo_text": "<p>English text.</p><script>x</script>"},
+            "ar": {"name": "اختبار"},
+        },
+    }
+    created = await client.post("/api/v1/admin/categories", headers=h, json=body)
+    assert created.status_code == 201, created.text
+    cid = created.json()["id"]
+
+    async def read(lang=None):
+        return (await client.get(f"/api/v1/categories/by-slug/{slug}", params={"lang": lang} if lang else None)).json()
+
+    assert ((await read())["seo_title"], (await read())["seo_text"]) == ("Türkçe başlık", "<p>Türkçe metin.</p>")
+    # Cleaned like every rich text; never the Turkish on another language's page.
+    assert ((await read("en"))["seo_title"], (await read("en"))["seo_text"]) == ("English heading", "<p>English text.</p>")
+    assert ((await read("ar"))["seo_title"], (await read("ar"))["seo_text"]) == (None, None)
+    assert (await read("en"))["locales"] == ["tr", "en", "ar"]
+
+    # The panel's form sends only the name and the introduction: the passage stays.
+    panel = {"name": "Kapanış Test", "slug": slug, "translations": {"en": {"name": "Closing Test 2"}, "ar": {"name": "اختبار"}}}
+    assert (await client.put(f"/api/v1/admin/categories/{cid}", headers=h, json=panel)).status_code == 200
+    english = await read("en")
+    assert (english["name"], english["seo_title"], english["seo_text"]) == ("Closing Test 2", "English heading", "<p>English text.</p>")
+    # Sent blank on purpose, it is cleared.
+    panel["translations"]["en"] = {"name": "Closing Test 2", "seo_title": None, "seo_text": None}
+    assert (await client.put(f"/api/v1/admin/categories/{cid}", headers=h, json=panel)).status_code == 200
+    assert (await read("en"))["seo_text"] is None
     await db_session.delete(await db_session.get(Category, cid))
     await db_session.commit()
 

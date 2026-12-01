@@ -56,11 +56,21 @@ class ProductTranslation(_Translation):
 class CategoryTranslation(_Translation):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)]
     description: str | None = Field(default=None, max_length=RICH_TEXT_MAX)
+    #: The passage closing the page ("Alt SEO Metni") in this language. The
+    #: panel's form does not edit these yet: left out of a save, the stored
+    #: ones stay (app.api.v1.admin_taxonomy).
+    seo_title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)] | None = None
+    seo_text: str | None = Field(default=None, max_length=RICH_TEXT_MAX)
 
-    @field_validator("description")
+    @field_validator("description", "seo_text")
     @classmethod
     def _clean_description(cls, text: str | None) -> str | None:
         return to_rich_html(text)
+
+    @field_validator("seo_title")
+    @classmethod
+    def _blank_title(cls, text: str | None) -> str | None:
+        return text or None
 
 
 ProductTranslations = dict[Locale, ProductTranslation]
