@@ -70,6 +70,13 @@ def visible_ids(rows) -> set[int]:
     return shown
 
 
+# A category page listing fewer published products than this is thin: the
+# storefront keeps it out of the index and the sitemap while it is (frontend
+# lib/seo THIN_LISTING, the same number), and a group in products.THIN_FIRST
+# opens its own grid with such subcategories' products.
+THIN_LISTING = 3
+
+
 def category_subtree(slug: str):
     """Ids of the category with this slug and all its descendants (recursive CTE)."""
     tree = select(Category.id).where(Category.slug == slug).cte("category_tree", recursive=True)

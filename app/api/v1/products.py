@@ -44,7 +44,7 @@ from app.schemas.catalog import (
 from app.schemas.cart import CartLineInfo, StockCheckLine, StockCheckRequest
 from app.schemas.i18n import Locale
 from app.services import localize, slug_redirects
-from app.services.categories import category_subtree, memberships, products_in, ranked_order
+from app.services.categories import THIN_LISTING, category_subtree, memberships, products_in, ranked_order
 from app.services.search_synonyms import squashed, synonym_categories, synonym_subtree
 from app.services.checkout_engine import CENTRAL_STOCK, HAVALE_SWITCH, shows_stock_count, stock_on_hand
 from app.services.exchange_rates import Rates, RatesUnavailable, get_rates
@@ -494,10 +494,40 @@ async def list_products(
             .scalar_subquery()
         )
         order = (*ranked_order(rank), *order)
+        if category in THIN_FIRST and not (q and q.strip()):
+            # The group's small brands first (still behind anything sold out,
+            # as everywhere): their own pages are kept out of the index.
+            thin = await _thin_children(db, category, access)
+            if thin:
+                order = (Product.id.in_(products_in(thin)).desc(), *order)
     result = await db.execute(
         stmt.options(*_VARIANT_LOADS).order_by(*((buyable.desc(),) if buyable is not None else ()), *order).offset(skip).limit(limit)
     )
     return await _catalog_view(db, user, list(result.scalars().all()), lang)
+
+
+# Groups whose "Önerilen" opens with the products of their thin subcategories
+# (1–2 published products: pages the storefront keeps out of the index), so a
+# one- or two-model brand is still seen in the group's grid. Live: a brand that
+# reaches THIN_LISTING drops out of it, one that falls below joins it.
+THIN_FIRST: frozenset[str] = frozenset({"rus-takimlar"})
+
+
+async def _thin_children(db: AsyncSession, slug: str, access: Restrictions) -> list[int]:
+    """The active subcategories of this category listing 1 to THIN_LISTING - 1
+    products on the storefront for this viewer, counted as the category list
+    counts them (a product in two of them once each). Only their own products:
+    the groups in THIN_FIRST have no deeper level."""
+    parent = select(Category.id).where(Category.slug == slug).scalar_subquery()
+    listed = memberships().subquery()
+    rows = await db.execute(
+        select(Category.id, func.count(func.distinct(listed.c.product_id)))
+        .join(listed, listed.c.category_id == Category.id)
+        .join(Product, Product.id == listed.c.product_id)
+        .where(Category.parent_id == parent, Category.is_active.is_(True), Product.on_storefront(), visible(access))
+        .group_by(Category.id)
+    )
+    return [category_id for category_id, count in rows.all() if 0 < count < THIN_LISTING]
 
 
 def _buyable():
