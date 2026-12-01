@@ -1,16 +1,17 @@
 """Public brand list (menu "Markalar" and the homepage marquee)."""
 
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_optional_user
 from app.core.database import get_db
 from app.models.brand import Brand
+from app.models.catalog import Product
 from app.schemas.taxonomy import BrandRead
 from app.models.user import User
 from app.services.media import media_url
-from app.services.tier_access import restrictions_for
+from app.services.tier_access import restrictions_for, visible
 
 router = APIRouter(prefix="/brands", tags=["brands"])
 
@@ -32,11 +33,24 @@ def brand_read(brand: Brand, request: Request) -> BrandRead:
 async def list_brands(
     request: Request, user: User | None = Depends(get_optional_user), db: AsyncSession = Depends(get_db)
 ):
-    """The active brands — less those the viewer's group may not see."""
-    hidden = (await restrictions_for(db, user)).brand_ids
+    """The active brands — less those the viewer's group may not see — each
+    with how many of its products the viewer can buy (`product_count`), as its
+    page lists them: by the brand relation, published and not deleted."""
+    access = await restrictions_for(db, user)
+    hidden = access.brand_ids
     result = await db.execute(
         select(Brand)
         .where(Brand.is_active.is_(True), *([Brand.id.notin_(hidden)] if hidden else []))
         .order_by(Brand.sort_order, Brand.name)
     )
-    return [brand_read(b, request) for b in result.scalars()]
+    brands = list(result.scalars())
+    counts = dict(
+        (
+            await db.execute(
+                select(Product.brand_id, func.count(Product.id))
+                .where(Product.brand_id.is_not(None), Product.on_storefront(), visible(access))
+                .group_by(Product.brand_id)
+            )
+        ).all()
+    )
+    return [brand_read(b, request).model_copy(update={"product_count": counts.get(b.id, 0)}) for b in brands]

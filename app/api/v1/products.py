@@ -405,6 +405,7 @@ async def _catalog_view(
                     sku=v.sku,
                     color_name=v.color_name,
                     attributes=v.attributes,
+                    weight_kg=v.weight_kg,
                     price=price,
                     origin_price=origin,
                     list_price=_price_for(v, retail_id, rates, retail=True)[0],

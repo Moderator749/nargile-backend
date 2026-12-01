@@ -13,6 +13,7 @@ from app.models.order import (
     ShippingPayer,
     TransportMode,
 )
+from app.models.user import SegmentType
 from app.schemas.address import InvoiceAddress, ShippingAddress, valid_contact_phone
 
 # Both Yurtiçi Kargo options; the agreement number belongs to the carrier, not
@@ -258,6 +259,9 @@ class OrderRead(BaseModel):
     recovered_at: datetime | None = None
     # "WhatsApp ile Kurtar": the 5% "Kurtarma İndirimi", already in `discount_amount`.
     recovery_discount: Decimal = Decimal("0.00")
+    # The customer's price list when it was placed; a retail (or guest) order's
+    # failed card payment can be finished by havale from its page (pay-by-transfer).
+    segment_code: SegmentType | None = None
     delivered_at: datetime | None = None
     returned_at: datetime | None = None
     return_reason: str | None = None

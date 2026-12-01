@@ -147,4 +147,11 @@ class CartCalculateResponse(BaseModel):
     vat_rates: list[Decimal] = Field(default_factory=list)
     loyalty_points_to_earn: int
     payment_method: PaymentMethod
+    # The same cart paid by havale/EFT, whichever method is picked: what the
+    # payment step's havale card states up front ("Havale ile 1.473,94 TL").
+    # None when havale would take nothing off (a B2B list, a cart of products
+    # without the discount) or could not be priced.
+    transfer_net_total: Decimal | None = None
+    transfer_discount_rate: Decimal | None = None
+    transfer_discount_amount: Decimal | None = None
     items: list[CartItemBreakdown]

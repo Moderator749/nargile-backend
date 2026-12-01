@@ -130,6 +130,9 @@ class CatalogVariantRead(BaseModel):
     # The "Renk" this variant is; null on a product with no colour axis.
     color_name: str | None = None
     attributes: dict | None
+    # Its weight in kg where the admin recorded one: a visitor's cart estimate
+    # weighs its coal by it, as checkout's "%50 Kuralı" does (none counts 0 kg).
+    weight_kg: Decimal | None = None
     # Always TRY, because that is what the cart charges. None = not sold to this
     # segment (or its foreign price could not be converted today).
     price: CatalogPrice | None

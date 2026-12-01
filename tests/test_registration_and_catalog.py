@@ -140,6 +140,8 @@ async def test_catalog_never_exposes_other_segment_prices(client: AsyncClient, p
         "sku",
         "color_name",
         "attributes",
+        # Not a price: the colour's weight, for the coal rule in a visitor's cart estimate.
+        "weight_kg",
         "price",
         "origin_price",
         "list_price",

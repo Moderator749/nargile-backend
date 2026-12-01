@@ -238,6 +238,10 @@ class BrandRead(BaseModel):
     description: str | None = None
     is_active: bool
     sort_order: int
+    # How many products of it the viewer can buy on the storefront (its page's
+    # list, by the brand relation); None where not counted (the admin's views).
+    # The homepage marquee leaves out a brand at 0, whose page would be empty.
+    product_count: int | None = None
 
 
 class BrandOrderWrite(BaseModel):

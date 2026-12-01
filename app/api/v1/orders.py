@@ -2,8 +2,9 @@ import logging
 import time
 import uuid
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
@@ -14,7 +15,7 @@ from app.api.deps import get_current_user, get_session_factory
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.order import Order, OrderStatus, PaymentMethod
-from app.models.user import User
+from app.models.user import SegmentType, User
 from app.api.v1.payments import CARD_OFF
 from app.schemas.cart import CartCalculateResponse, CartItemBreakdown, ShippingBreakdown, VolumeTier
 from app.schemas.order import CartItemInput, CheckoutRequest, OrderLookup, OrderRead
@@ -70,6 +71,19 @@ async def calculate_cart(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+
+    # The havale figure for the payment step's card, priced by the same engine.
+    transfer = cart
+    if payload.payment_method != PaymentMethod.BANK_TRANSFER:
+        try:
+            transfer = await engine.resolve_cart(
+                user, variant_quantities, PaymentMethod.BANK_TRANSFER,
+                points_to_redeem=payload.points_to_redeem,
+                shipping_method=payload.shipping_method,
+            )
+        except ValueError:
+            transfer = None
+    offers_transfer = transfer is not None and transfer.discount_amount > 0
 
     s = cart.shipping
     params = cart.params
@@ -131,6 +145,9 @@ async def calculate_cart(
         vat_rates=sorted({i.vat_rate for i in cart.items}),
         loyalty_points_to_earn=cart.loyalty_points_to_earn,
         payment_method=cart.payment_method,
+        transfer_net_total=transfer.net_total if offers_transfer else None,
+        transfer_discount_rate=transfer.discount_rate if offers_transfer else None,
+        transfer_discount_amount=transfer.discount_amount if offers_transfer else None,
         items=[
             CartItemBreakdown(
                 variant_id=i.variant.id,
@@ -298,6 +315,65 @@ async def release_payment(
         )
         await db.commit()
         await db.refresh(order, attribute_names=["items"])
+    return order
+
+
+# How long after a card order its page may still finish it by havale/EFT: the
+# visit straight after the failure, or the customer coming back to it later.
+TRANSFER_AFTER_FAILURE_HOURS = 72
+_ISTANBUL = ZoneInfo("Europe/Istanbul")
+
+
+@router.post("/{order_id}/pay-by-transfer", response_model=OrderRead)
+async def pay_by_transfer(
+    order_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """"Havale/EFT ile tamamla" on a failed card payment's page: the same order,
+    its own goods, as a bank transfer at the store's havale rate (5%, 7% from
+    30,000 TL — `order_lifecycle.recovery_rate`), waiting 48 hours for the money.
+    What "WhatsApp ile Kurtar" does from the panel (recover_to_transfer), done
+    by the customer: its stock taken again (409 naming the lines when sold
+    since, and the order left as it was).
+
+    Only the customer's own order (another's is a 404, as on GET), only a
+    retail one (a firm's list has its own havale terms), only a card payment
+    that failed (PAYMENT_FAILED) within TRANSFER_AFTER_FAILURE_HOURS of being
+    placed. Asked again once it is done, it answers the order unchanged, so a
+    double tap never gives the discount twice."""
+    order = await db.scalar(
+        select(Order)
+        .where(Order.id == order_id, Order.user_id == current_user.id)
+        .options(selectinload(Order.items))
+        .with_for_update()
+    )
+    if order is None:
+        raise HTTPException(status_code=404, detail="Sipariş bulunamadı")
+    if order.status == OrderStatus.AWAITING_TRANSFER and order.recovery_discount > 0:
+        return order  # already done (a second tap, another tab)
+    if order.status != OrderStatus.PAYMENT_FAILED or order.payment_method != PaymentMethod.CREDIT_CARD:
+        raise HTTPException(status_code=409, detail="Yalnızca kartla ödemesi başarısız olan bir sipariş havaleye çevrilebilir.")
+    if order.is_quote or order.segment_code not in (None, SegmentType.RETAIL):
+        raise HTTPException(status_code=409, detail="Bu sipariş havaleye çevrilemez; lütfen bizimle iletişime geçin.")
+    now = datetime.now(timezone.utc)
+    if now - order.created_at > timedelta(hours=TRANSFER_AFTER_FAILURE_HOURS):
+        raise HTTPException(
+            status_code=409,
+            detail="Bu siparişin havaleye çevrilme süresi doldu; sepetinizden yeni bir sipariş verebilirsiniz.",
+        )
+    try:
+        await order_lifecycle.recover_to_transfer(db, order, now)
+    except order_lifecycle.StockShortage as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=f"Stok yetersiz, sipariş havaleye çevrilemedi — {exc}") from exc
+    # For the staff: this one was not a "WhatsApp ile Kurtar".
+    stamp = now.astimezone(_ISTANBUL).strftime("%d.%m.%Y %H:%M")
+    note = f"Müşteri ödeme hatası sayfasından havaleye çevirdi ({stamp})."
+    order.internal_note = f"{order.internal_note}\n{note}" if order.internal_note else note
+    await db.commit()
+    await db.refresh(order, attribute_names=["items"])
+    logger.info("Order %s switched to bank transfer by the customer", order.order_number)
     return order
 
 
