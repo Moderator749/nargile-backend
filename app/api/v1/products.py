@@ -928,6 +928,108 @@ async def list_bestsellers(
     return await _catalog_view(db, user, list(result.scalars().all()), lang)
 
 
+# The cart's "Sepetinizi Tamamlayın" strip (2026-12-02): small add-ons a hookah
+# order often lacks, one shelf after another in this order — the consumables
+# first. Each shelf's own "Önerilen" order (the admin's ranking) picks within it.
+CART_ADDON_SHELVES: tuple[str, ...] = (
+    "folyolar",
+    "deliciler",
+    "contalar",
+    "sipsiler",
+    "tahliye-bilyeleri",
+    "elekler",
+    "temizlik-fircalari",
+)
+# "Under 200 TL": the price the viewer would pay for it now (VAT included).
+CART_ADDON_MAX_PRICE = Decimal("200")
+# How far into each shelf to look; the strip shows at most a dozen in all.
+CART_ADDON_PER_SHELF = 8
+
+
+def _addon_price(product: CatalogProductRead) -> Decimal | None:
+    """What one click on the strip would add the product at, in TRY with VAT:
+    its one colour's live deal price, else its price. None when that cannot be
+    one click — several colours to choose from, none in stock, no price, or a
+    price not in lira."""
+    if len(product.variants) != 1:
+        return None
+    variant = product.variants[0]
+    price = variant.flash_sale.price if variant.flash_sale else variant.price
+    if not variant.in_stock or price is None or price.currency != CurrencyType.TRY:
+        return None
+    return price.price_incl_tax
+
+
+def pick_cart_addons(
+    shelves: list[list[CatalogProductRead]],
+    *,
+    limit: int,
+    max_price: Decimal = CART_ADDON_MAX_PRICE,
+) -> list[CatalogProductRead]:
+    """The strip's products: from each shelf in turn its next one that can be
+    added in one click for less than `max_price` — so a folyo, a delici, a
+    conta… before a second of any — until `limit`. A product on two shelves is
+    offered once."""
+    queues = [[p for p in shelf if (price := _addon_price(p)) is not None and price < max_price] for shelf in shelves]
+    picked: list[CatalogProductRead] = []
+    seen: set[uuid.UUID] = set()
+    while len(picked) < limit and any(queues):
+        for queue in queues:
+            while queue and queue[0].id in seen:
+                queue.pop(0)
+            if not queue or len(picked) >= limit:
+                continue
+            product = queue.pop(0)
+            seen.add(product.id)
+            picked.append(product)
+    return picked
+
+
+@router.get("/cart-addons", response_model=list[CatalogProductRead])
+async def list_cart_addons(
+    variants: list[uuid.UUID] | None = Query(None, max_length=100, description="The variant ids already in the cart"),
+    limit: int = Query(6, ge=1, le=12),
+    lang: Locale | None = LANG,
+    user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """The cart's "Sepetinizi Tamamlayın": published, in-stock accessories from
+    CART_ADDON_SHELVES under CART_ADDON_MAX_PRICE at the caller's own price,
+    never a product already in the cart (any of its colours), picked by
+    `pick_cart_addons`. Priced and translated as every catalog list is."""
+    access = await restrictions_for(db, user)
+    in_cart = select(ProductVariant.product_id).where(ProductVariant.id.in_(variants)) if variants else None
+    shelf_ids: list[list[uuid.UUID]] = []
+    found: dict[uuid.UUID, Product] = {}
+    for slug in CART_ADDON_SHELVES:
+        rank = (
+            select(CategoryProductOrder.position)
+            .where(
+                CategoryProductOrder.category_id == select(Category.id).where(Category.slug == slug).scalar_subquery(),
+                CategoryProductOrder.product_id == Product.id,
+            )
+            .correlate(Product)
+            .scalar_subquery()
+        )
+        stmt = apply_catalog_filters(select(Product), category=slug, q=None, published_only=True, access=access).where(
+            _buyable()
+        )
+        if in_cart is not None:
+            stmt = stmt.where(Product.id.not_in(in_cart))
+        rows = (
+            await db.execute(
+                stmt.options(*_VARIANT_LOADS)
+                .order_by(*ranked_order(rank), Product.name, Product.id)
+                .limit(CART_ADDON_PER_SHELF)
+            )
+        ).scalars().all()
+        shelf_ids.append([p.id for p in rows])
+        found.update((p.id, p) for p in rows)
+    # Priced together: one rates lookup and one flash-sale query for the lot.
+    views = {v.id: v for v in await _catalog_view(db, user, list(found.values()), lang)}
+    return pick_cart_addons([[views[i] for i in ids] for ids in shelf_ids], limit=limit)
+
+
 def _current_retail_price(product: CatalogProductRead):
     """What the product's card shows a retail buyer, in TRY with KDV: the colour
     it opens on (the first in stock, else the first), at its live deal price if
