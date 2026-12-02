@@ -257,8 +257,7 @@ async def test_last_address_prefill(client: AsyncClient, customer_user: User, ca
 
 async def test_parapuan_on_paid_order_in_band(client: AsyncClient, admin_user: User, customer_user: User, catalog):
     normal_v, _ = catalog
-    # 25,000 by card: all of it paid (a transfer's havale discount would come off; see test_sultan_puan_net_earning)
-    order = (await _checkout(client, customer_user, normal_v, qty=5, payment_method="CREDIT_CARD")).json()
+    order = (await _checkout(client, customer_user, normal_v, qty=5)).json()  # 25,000
     resp = await _approve(client, admin_user, order["id"])
     assert resp.json()["loyalty_points_awarded"] == 2500
     wallet = (await client.get("/api/v1/me/wallet", headers=auth_header(customer_user))).json()
@@ -273,7 +272,7 @@ async def test_kumbara_grants_5pct_when_small_orders_reach_20k(
     normal_v, _ = catalog
     awards = []
     for _ in range(4):
-        order = (await _checkout(client, customer_user, normal_v, qty=1, payment_method="CREDIT_CARD")).json()
+        order = (await _checkout(client, customer_user, normal_v, qty=1)).json()
         awards.append((await _approve(client, admin_user, order["id"])).json()["loyalty_points_awarded"])
     assert awards == [0, 0, 0, 1000]
 
@@ -282,12 +281,11 @@ async def test_kumbara_grants_5pct_when_small_orders_reach_20k(
     assert Decimal(wallet["milestone"]["spent"]) == 0  # counter restarted
     assert wallet["history"][0]["source"] == "KUMBARA"
 
-    # The next small order starts a fresh accumulation — with what was paid:
-    # ₺5,000 by transfer is ₺4,750 after the 5% havale discount.
+    # The next small order starts a fresh accumulation.
     order = (await _checkout(client, customer_user, normal_v, qty=1)).json()
     await _approve(client, admin_user, order["id"])
     wallet = (await client.get("/api/v1/me/wallet", headers=auth_header(customer_user))).json()
-    assert Decimal(wallet["milestone"]["spent"]) == Decimal("4750.00")
+    assert Decimal(wallet["milestone"]["spent"]) == Decimal("5000.00")
 
 
 async def test_kumbara_ignores_unpaid_and_large_orders(
@@ -445,8 +443,7 @@ async def test_admin_rejects_approved_order_and_voids_earned_points(
     """"Reddet" on a paid order: stock returns and the ParaPuan it earned is void."""
     normal_v, _ = catalog
     user_id = customer_user.id
-    # 25,000 by card → 10% ParaPuan
-    order = (await _checkout(client, customer_user, normal_v, qty=5, payment_method="CREDIT_CARD")).json()
+    order = (await _checkout(client, customer_user, normal_v, qty=5)).json()  # 25,000 → 10% ParaPuan
     stock_after_order = await db_session.scalar(
         select(Inventory.quantity).where(Inventory.variant_id == normal_v.id)
     )

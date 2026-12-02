@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import case, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -33,13 +33,6 @@ from app.services.store_parameters import DEFAULT_LOYALTY, LoyaltyParameters, lo
 POINT_LIFETIME = timedelta(days=365)
 EXPIRY_WARNING = timedelta(days=30)
 
-# From this moment an order's Sultan Puan — the standard award and its share
-# of the annual bonus — goes by what the customer actually paid for its goods
-# (`earning_base`), not by the goods' list total. Orders paid before it keep
-# counting toward the annual bonus as they did when they were paid (their
-# list total), so nobody's progress moves under them.
-NET_EARNING_SINCE = datetime(2026, 12, 2, 8, 0, tzinfo=timezone.utc)
-
 ZERO = Decimal("0.00")
 
 
@@ -48,31 +41,29 @@ def points_for(subtotal: Decimal, loyalty: LoyaltyParameters = DEFAULT_LOYALTY) 
     return loyalty.points_for(subtotal)
 
 
-def net_paid(goods: Decimal, discounts: Decimal) -> Decimal:
-    """What is paid in money for the goods: their total less every discount
-    (ciro, havale, "Kurtarma İndirimi" and the Sultan Puan spent on them).
-    Shipping is never part of it; never below zero."""
-    return max((goods - discounts).quantize(Decimal("0.01")), ZERO)
+def net_paid(goods: Decimal, points_discount: Decimal) -> Decimal:
+    """What Sultan Puan is earned on: the goods' total less the Sultan Puan
+    spent on them, in TRY. The havale and ciro discounts do not reduce it, and
+    shipping is never part of it; never below zero."""
+    return max((goods - points_discount).quantize(Decimal("0.01")), ZERO)
 
 
 def earning_base(order: Order) -> Decimal:
-    """What an order earns Sultan Puan on: the money paid for its goods.
+    """What an order earns Sultan Puan on: its goods less the points spent.
 
-    `discount_amount` already holds every discount the order took — the volume
-    discount, the havale discount, the Sultan Puan spent and a recovery
-    discount — so a ₺4,000 order with 2,000 points spent earns on ₺2,000, and
-    one paid in full with points earns on nothing. The band and the annual
-    ceiling are judged on this too, so an order the points bring under the
-    band counts toward the annual bonus instead.
+    A ₺20,000 transfer earns on ₺20,000 (its 5% havale discount does not take
+    it under the band); ₺25,000 with 3,000 points spent earns on ₺22,000;
+    ₺4,000 with 2,000 points spent on ₺2,000 — under the band, so it counts
+    toward the annual bonus instead; paid in full with points, on nothing.
+    The band and the annual ceiling are judged on this too. Orders from before
+    `points_discount` existed spent no points, so this is their goods' total.
     """
-    return net_paid(order.total_amount, order.discount_amount or ZERO)
+    return net_paid(order.total_amount, order.points_discount or ZERO)
 
 
 def _milestone_amount():
-    """`earning_base` in SQL, for the annual bonus's sum: what was paid for an
-    order's goods from NET_EARNING_SINCE on, its goods' total before that."""
-    paid = func.greatest(Order.total_amount - func.coalesce(Order.discount_amount, 0), 0)
-    return case((Order.paid_at >= NET_EARNING_SINCE, paid), else_=Order.total_amount)
+    """`earning_base` in SQL, for the annual bonus's sum."""
+    return func.greatest(Order.total_amount - func.coalesce(Order.points_discount, 0), 0)
 
 
 @dataclass
@@ -196,8 +187,7 @@ async def milestone_progress(
     "`annual_period_days` ago" and their last bonus — so spending that earned a
     bonus never counts toward another, and spending older than the window drops
     out of it. Orders at or above `annual_order_ceiling` are left out. Each
-    order counts what was paid for its goods (`earning_base`; see
-    NET_EARNING_SINCE for orders paid before the rule).
+    order counts its goods less the points spent on them (`earning_base`).
     """
     now = now or datetime.now(timezone.utc)
     window_start = now - timedelta(days=loyalty.annual_period_days)
@@ -234,8 +224,9 @@ async def award_for_paid_order(db: AsyncSession, order: Order, now: datetime) ->
     The rules are the live store parameters: nothing at all while the program
     is switched off; the standard award for an order inside the band; and the
     annual bonus when this order brings the rolling spend to the target. Both
-    go by `earning_base`, the money paid for the goods: spending Sultan Puan
-    does not stop an order from earning, it earns on what is left to pay.
+    go by `earning_base`, the goods less the points spent: spending Sultan
+    Puan does not stop an order from earning, and a havale or ciro discount
+    does not reduce it.
 
     Points belong to the Perakende price list, Bireysel or Kurumsal; a Kafe,
     Toptan or Bayi account earns none — see ``app.services.perks.loyalty_perks``. Loading the buyer here rather than taking it as an

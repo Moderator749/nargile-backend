@@ -368,13 +368,9 @@ def _loyalty_percent(order: Order, user: User, loyalty: LoyaltyParameters | None
 
 def _recovery_earns_points(order: Order, params: StoreParameters) -> bool:
     """Whether the order, paid by transfer after "WhatsApp ile Kurtar", earns
-    Sultan Puan: what `wallet` grants on — the money paid for its goods, so with
-    the recovery discount off too (already in `discount_amount` once recovered,
-    still to come on a failed card order) — inside the band."""
-    base = wallet.earning_base(order)
-    if not order.recovery_discount:
-        base -= order_lifecycle.recovery_discount_for(order, order_lifecycle.recovery_rate(params, order))
-    return params.loyalty.points_for(base) > 0
+    Sultan Puan: what `wallet` grants on — its goods less the points spent (the
+    recovery's havale discount does not reduce it) — inside the band."""
+    return params.loyalty.points_for(wallet.earning_base(order)) > 0
 
 
 def _list_item(

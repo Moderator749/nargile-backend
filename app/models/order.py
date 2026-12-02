@@ -260,6 +260,12 @@ class Order(Base):
     recovery_discount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), default=Decimal("0.00"), server_default="0.00"
     )
+    # What the Sultan Puan redeemed at checkout took off, in TRY. Already
+    # counted in `discount_amount`; kept apart because Sultan Puan is earned on
+    # the goods less this alone (`wallet.earning_base`).
+    points_discount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), default=Decimal("0.00"), server_default="0.00"
+    )
     # When it reached the customer: the carrier's delivery, or the hand-over at the shop.
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     returned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

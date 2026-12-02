@@ -1,18 +1,16 @@
-"""Sultan Puan is earned on what the customer pays for the goods.
+"""Sultan Puan is earned on the goods less the Sultan Puan spent on them.
 
-`wallet.earning_base`: the goods' total less every discount — ciro, havale,
-"Kurtarma İndirimi" and the Sultan Puan spent — never shipping. Spending points
-does not stop an order from earning; it earns on what is left to pay, and the
-band and the annual ceiling are judged on that too.
+`wallet.earning_base` = max(0, goods' total − `points_discount`). The havale
+(5% / 7%) and ciro discounts do not reduce it, shipping is never part of it,
+and the band and the annual ceiling are judged on it.
 
-Covers:
-- ₺4,000 with 2,000 points spent → ₺2,000 paid → points on ₺2,000 (preview = award)
-- Paid in full with points → 0 points, and nothing toward the annual bonus
-- No points spent → unchanged (card); a transfer's havale discount comes off
-- Points bring an order under the band → it counts toward the annual bonus
-- Cancellation / return: the points earned are void, the points spent come back
-- No double award on a repeated approval or a second call
-- Orders paid before NET_EARNING_SINCE keep counting their goods' total
+Covers the owner's four examples (2026-12-02):
+1. ₺20,000 by havale, no points → base ₺20,000 → 2,000 points (not pushed under the band by the 5%)
+2. ₺25,000 by havale with 3,000 points → base ₺22,000 → 2,200 points
+3. ₺4,000 with 2,000 points → base ₺2,000 → 0 points, ₺2,000 toward the annual bonus
+4. Paid in full with points → base ₺0 → 0 points, nothing toward the annual bonus
+and: preview = award, the ciro discount, cancellation / return, no double award,
+the WhatsApp recovery promise.
 """
 
 import uuid
@@ -21,14 +19,14 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 from httpx import AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.catalog import Inventory, Product, ProductVariant, VariantPrice, WarehouseType
 from app.models.loyalty import LoyaltyLedger, PointSource, TransactionType
 from app.models.order import Order
 from app.models.user import SegmentType, User
-from app.services.wallet import NET_EARNING_SINCE, award_for_paid_order, earning_base, net_paid
+from app.services.wallet import award_for_paid_order, earning_base, net_paid
 from tests.conftest import auth_header
 from tests.test_operations import _approve, _checkout
 from tests.test_sultan_puan import _set_loyalty, _wallet, restore_defaults  # noqa: F401 (autouse)
@@ -89,12 +87,15 @@ async def _approved(client, admin, order_id) -> int:
 # ── The rule itself ──────────────────────────────────────────────────────────
 
 
-def test_net_paid_is_the_goods_less_every_discount_never_below_zero():
+def test_the_base_is_the_goods_less_the_points_spent_never_below_zero():
     assert net_paid(Decimal("4000.00"), Decimal("2000.00")) == Decimal("2000.00")
     assert net_paid(Decimal("4000.00"), Decimal("4000.00")) == Decimal("0.00")
     assert net_paid(Decimal("4000.00"), Decimal("4500.00")) == Decimal("0.00")
-    order = SimpleNamespace(total_amount=Decimal("25000.00"), discount_amount=Decimal("1250.00"))
-    assert earning_base(order) == Decimal("23750.00")
+    # A havale discount sits in discount_amount, and does not come off.
+    order = SimpleNamespace(
+        total_amount=Decimal("25000.00"), discount_amount=Decimal("4100.00"), points_discount=Decimal("3000.00")
+    )
+    assert earning_base(order) == Decimal("22000.00")
 
 
 # ── The owner's example: ₺4,000, 2,000 points spent ─────────────────────────
@@ -119,7 +120,7 @@ async def test_points_spent_still_earn_on_the_money_paid(
     assert wallet["balance"] == 200  # 2,000 − 2,000 spent + 200 earned
 
 
-async def test_paid_in_full_with_points_earns_nothing(
+async def test_example_4_paid_in_full_with_points_earns_nothing(
     client: AsyncClient, db_session: AsyncSession, admin_user: User, customer_user: User, segments
 ):
     await _set_loyalty(client, admin_user, **FLAT)
@@ -137,66 +138,85 @@ async def test_paid_in_full_with_points_earns_nothing(
     assert Decimal(wallet["milestone"]["spent"]) == 0  # ₺0 paid adds nothing toward the annual bonus
 
 
-# ── No points spent ──────────────────────────────────────────────────────────
+# ── Havale / ciro do not reduce it (examples 1 and 2) ───────────────────────
+
+
+async def test_example_1_a_20000_transfer_earns_2000_the_havale_discount_does_not_count(
+    client: AsyncClient, admin_user: User, customer_user: User, catalog
+):
+    normal_v, _ = catalog  # ₺5,000
+    quote = await _quote(client, customer_user, normal_v, qty=4, payment_method="BANK_TRANSFER")
+    assert Decimal(quote["discount_amount"]) == Decimal("1000.00")  # 5% havale
+    assert Decimal(quote["net_total"]) == Decimal("19000.00")
+    assert quote["loyalty_points_to_earn"] == 2000
+    order = await _order(client, customer_user, normal_v, qty=4, payment_method="BANK_TRANSFER")
+    assert await _approved(client, admin_user, order["id"]) == 2000
+
+
+async def test_example_2_a_25000_transfer_with_3000_points_earns_2200(
+    client: AsyncClient, db_session: AsyncSession, admin_user: User, customer_user: User, catalog
+):
+    normal_v, _ = catalog
+    await _give_points(db_session, customer_user, 3000)
+    quote = await _quote(client, customer_user, normal_v, qty=5, points=3000, payment_method="BANK_TRANSFER")
+    assert Decimal(quote["points_discount"]) == Decimal("3000.00")
+    assert quote["loyalty_points_to_earn"] == 2200
+    order = await _order(client, customer_user, normal_v, qty=5, points=3000, payment_method="BANK_TRANSFER")
+    assert Decimal(str((await db_session.get(Order, uuid.UUID(order["id"]))).points_discount)) == Decimal("3000.00")
+    assert await _approved(client, admin_user, order["id"]) == 2200
+    assert (await _wallet(client, customer_user))["balance"] == 2200  # 3,000 − 3,000 + 2,200
 
 
 async def test_without_points_a_card_order_earns_as_before(
     client: AsyncClient, admin_user: User, customer_user: User, catalog
 ):
-    normal_v, _ = catalog  # ₺5,000
+    normal_v, _ = catalog
     assert (await _quote(client, customer_user, normal_v, qty=5))["loyalty_points_to_earn"] == 2500
     order = await _order(client, customer_user, normal_v, qty=5)
     assert await _approved(client, admin_user, order["id"]) == 2500
 
 
-async def test_a_transfers_havale_discount_comes_off_what_is_earned_on(
-    client: AsyncClient, admin_user: User, customer_user: User, catalog
-):
-    normal_v, _ = catalog
-    # ₺25,000 less 5% havale = ₺23,750 paid → 2,375 points.
-    assert (await _quote(client, customer_user, normal_v, qty=5, payment_method="BANK_TRANSFER"))[
-        "loyalty_points_to_earn"
-    ] == 2375
-    order = await _order(client, customer_user, normal_v, qty=5, payment_method="BANK_TRANSFER")
-    assert await _approved(client, admin_user, order["id"]) == 2375
-
-
 # ── The live band and the annual bonus ("kumbara") ──────────────────────────
 
 
-async def test_points_that_bring_an_order_under_the_band_count_toward_the_annual_bonus(
+async def test_example_3_points_that_bring_an_order_under_the_band_go_to_the_annual_bonus(
+    client: AsyncClient, db_session: AsyncSession, admin_user: User, customer_user: User, segments, catalog
+):
+    """Live band: ₺4,000 with 2,000 points is a ₺2,000 base — no award now,
+    ₺2,000 toward the annual bonus (kumbara)."""
+    v4000 = await _variant(db_session, segments, "4000.00")
+    await _give_points(db_session, customer_user, 2000)
+    assert (await _quote(client, customer_user, v4000, points=2000))["loyalty_points_to_earn"] == 0
+    order = await _order(client, customer_user, v4000, points=2000)
+    assert await _approved(client, admin_user, order["id"]) == 0
+    assert Decimal((await _wallet(client, customer_user))["milestone"]["spent"]) == Decimal("2000.00")
+
+
+async def test_points_under_the_band_count_toward_the_bonus_which_the_next_order_completes(
     client: AsyncClient, db_session: AsyncSession, admin_user: User, customer_user: User, catalog
 ):
-    """Live rules: 10% from ₺20,000 to ₺29,999.99; the annual 1,000 once orders
-    under ₺20,000 reach ₺20,000. ₺25,000 with 6,000 points spent is ₺19,000
-    paid: no band award, but ₺19,000 toward the bonus — which the next ₺5,000
-    order completes."""
+    """₺25,000 with 6,000 points: ₺19,000 base, no band award, ₺19,000 toward
+    the bonus — the next ₺5,000 order makes ₺24,000 and earns the 1,000."""
     normal_v, _ = catalog
     await _give_points(db_session, customer_user, 6000)
-
-    quote = await _quote(client, customer_user, normal_v, qty=5, points=6000)
-    assert quote["loyalty_points_to_earn"] == 0
     order = await _order(client, customer_user, normal_v, qty=5, points=6000)
     assert await _approved(client, admin_user, order["id"]) == 0
     assert Decimal((await _wallet(client, customer_user))["milestone"]["spent"]) == Decimal("19000.00")
-
     nxt = await _order(client, customer_user, normal_v)
-    assert await _approved(client, admin_user, nxt["id"]) == 1000  # ₺24,000 ≥ ₺20,000: the annual bonus
+    assert await _approved(client, admin_user, nxt["id"]) == 1000
 
 
-async def test_a_band_order_with_some_points_earns_on_the_rest(
+async def test_the_ciro_discount_does_not_reduce_it_either(
     client: AsyncClient, db_session: AsyncSession, admin_user: User, customer_user: User, catalog
 ):
-    """₺30,000 is above the band alone; less its 5% ciro discount and 3,000
-    points it is ₺25,500 paid — inside the band — so 2,550 points, granted as previewed."""
+    """₺30,000 with 3,000 points: ₺27,000 base (its 5% ciro discount not off) → 2,700."""
     normal_v, _ = catalog
     await _give_points(db_session, customer_user, 3000)
     quote = await _quote(client, customer_user, normal_v, qty=6, points=3000)
     assert Decimal(quote["volume_discount_amount"]) == Decimal("1500.00")
-    assert Decimal(quote["net_total"]) == Decimal("25500.00")
-    assert quote["loyalty_points_to_earn"] == 2550
+    assert quote["loyalty_points_to_earn"] == 2700
     order = await _order(client, customer_user, normal_v, qty=6, points=3000)
-    assert await _approved(client, admin_user, order["id"]) == 2550
+    assert await _approved(client, admin_user, order["id"]) == 2700
 
 
 # ── Cancellation, return, double award ───────────────────────────────────────
@@ -262,20 +282,19 @@ async def test_an_order_is_never_awarded_twice(
     assert list(earned) == [200]
 
 
-# ── History stays as it was ──────────────────────────────────────────────────
+# ── "WhatsApp ile Kurtar" ───────────────────────────────────────────────────
 
 
-async def test_orders_paid_before_the_rule_count_their_goods_total_toward_the_bonus(
+async def test_the_recovery_message_promises_points_on_the_full_goods(
     client: AsyncClient, db_session: AsyncSession, admin_user: User, customer_user: User, catalog
 ):
+    """A failed ₺20,000 card order, recovered at 5% havale: still 2,000 points,
+    so the message promises them."""
     normal_v, _ = catalog
-    old = await _order(client, customer_user, normal_v, payment_method="BANK_TRANSFER")  # ₺5,000, ₺4,750 paid
-    new = await _order(client, customer_user, normal_v, payment_method="BANK_TRANSFER")
-    for o in (old, new):
-        await _approved(client, admin_user, o["id"])
-    await db_session.execute(
-        update(Order).where(Order.id == uuid.UUID(old["id"])).values(paid_at=NET_EARNING_SINCE - timedelta(days=3))
-    )
+    order = await _order(client, customer_user, normal_v, qty=4)
+    row = await db_session.get(Order, uuid.UUID(order["id"]))
+    row.status = "PAYMENT_FAILED"
     await db_session.commit()
-    # The old one counts ₺5,000 as it did; the new one what was paid.
-    assert Decimal((await _wallet(client, customer_user))["milestone"]["spent"]) == Decimal("9750.00")
+    resp = await client.get(f"/api/v1/admin/orders/{order['id']}", headers=auth_header(admin_user))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["recovery_earns_points"] is True

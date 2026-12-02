@@ -397,12 +397,10 @@ class CheckoutEngine:
         net_total = (
             subtotal + shipping.cost - volume_amount - discount_amount - points_discount
         ).quantize(Decimal("0.01"))
-        # Earned on what is paid for the goods once every discount and the points
-        # spent are off (`wallet.earning_base`, which grants them): never shipping.
+        # Earned on the goods less the points spent (`wallet.earning_base`, which
+        # grants them): the havale and ciro discounts do not reduce it; never shipping.
         loyalty_points = (
-            self.calculate_loyalty_earnings(
-                net_paid(subtotal, volume_amount + discount_amount + points_discount), params.loyalty
-            )
+            self.calculate_loyalty_earnings(net_paid(subtotal, points_discount), params.loyalty)
             if loyalty
             else 0
         )
@@ -561,6 +559,7 @@ class CheckoutEngine:
             order_number=order_number,
             user_id=user.id,
             total_amount=cart.subtotal,
+            points_discount=cart.points_discount,
             shipping_cost=cart.cargo_cost,
             discount_amount=total_discount,
             payment_method=payment_method,

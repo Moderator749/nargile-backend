@@ -59,11 +59,9 @@ async def _wallet(client: AsyncClient, user: User) -> dict:
     return (await client.get("/api/v1/me/wallet", headers=auth_header(user))).json()
 
 
-async def _paid_order(client, admin, customer, variant, qty=1, payment_method="CREDIT_CARD") -> int:
-    """Check out and approve; the points the approval granted. By card, so the
-    goods' total is what is paid (a transfer's havale discount comes off what
-    Sultan Puan is earned on — see test_sultan_puan_net_earning)."""
-    order = (await _checkout(client, customer, variant, qty=qty, payment_method=payment_method)).json()
+async def _paid_order(client, admin, customer, variant, qty=1) -> int:
+    """Check out and approve; the points the approval granted."""
+    order = (await _checkout(client, customer, variant, qty=qty)).json()
     return (await _approve(client, admin, order["id"])).json()["loyalty_points_awarded"]
 
 
