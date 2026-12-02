@@ -33,7 +33,7 @@ from app.core.countries import TURKEY, country_name
 from app.schemas.address import address_line, international_line
 from app.schemas.admin import AdminOrderItemDetail, AdminOrderListItem, OrderApproveResponse, PaymentFailureRead
 from app.schemas.order import OrderItemRead, OrderRead
-from app.services import mailer, order_emails, order_lifecycle, order_sms, payment_failures, shipping, sms_settings
+from app.services import mailer, order_emails, order_lifecycle, order_sms, payment_failures, shipping, sms_settings, wallet
 from app.services.perks import loyalty_perks
 from app.services.pricing_engine import CURRENCY_PREFERENCE
 from app.services.store_parameters import LoyaltyParameters, StoreParameters, load_parameters
@@ -366,6 +366,17 @@ def _loyalty_percent(order: Order, user: User, loyalty: LoyaltyParameters | None
     return _percent(loyalty.base_rate)
 
 
+def _recovery_earns_points(order: Order, params: StoreParameters) -> bool:
+    """Whether the order, paid by transfer after "WhatsApp ile Kurtar", earns
+    Sultan Puan: what `wallet` grants on — the money paid for its goods, so with
+    the recovery discount off too (already in `discount_amount` once recovered,
+    still to come on a failed card order) — inside the band."""
+    base = wallet.earning_base(order)
+    if not order.recovery_discount:
+        base -= order_lifecycle.recovery_discount_for(order, order_lifecycle.recovery_rate(params, order))
+    return params.loyalty.points_for(base) > 0
+
+
 def _list_item(
     order: Order,
     user: User,
@@ -385,8 +396,7 @@ def _list_item(
         customer_is_guest=user.is_guest,
         recovery_discount_percent=_recovery_discount_percent(order, params),
         loyalty_percent=rate,
-        # `points_for` is what `wallet` grants: nothing outside the band.
-        recovery_earns_points=rate is not None and loyalty is not None and loyalty.points_for(order.total_amount) > 0,
+        recovery_earns_points=rate is not None and params is not None and _recovery_earns_points(order, params),
         company_title=user.profile.company_title if user.profile else None,
         billing_address=_billing_address(order, user),
         internal_note=order.internal_note,

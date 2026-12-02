@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -33,9 +33,46 @@ from app.services.store_parameters import DEFAULT_LOYALTY, LoyaltyParameters, lo
 POINT_LIFETIME = timedelta(days=365)
 EXPIRY_WARNING = timedelta(days=30)
 
+# From this moment an order's Sultan Puan — the standard award and its share
+# of the annual bonus — goes by what the customer actually paid for its goods
+# (`earning_base`), not by the goods' list total. Orders paid before it keep
+# counting toward the annual bonus as they did when they were paid (their
+# list total), so nobody's progress moves under them.
+NET_EARNING_SINCE = datetime(2026, 12, 2, 8, 0, tzinfo=timezone.utc)
+
+ZERO = Decimal("0.00")
+
+
 def points_for(subtotal: Decimal, loyalty: LoyaltyParameters = DEFAULT_LOYALTY) -> int:
     """Standard Sultan Puan for a single order of this subtotal."""
     return loyalty.points_for(subtotal)
+
+
+def net_paid(goods: Decimal, discounts: Decimal) -> Decimal:
+    """What is paid in money for the goods: their total less every discount
+    (ciro, havale, "Kurtarma İndirimi" and the Sultan Puan spent on them).
+    Shipping is never part of it; never below zero."""
+    return max((goods - discounts).quantize(Decimal("0.01")), ZERO)
+
+
+def earning_base(order: Order) -> Decimal:
+    """What an order earns Sultan Puan on: the money paid for its goods.
+
+    `discount_amount` already holds every discount the order took — the volume
+    discount, the havale discount, the Sultan Puan spent and a recovery
+    discount — so a ₺4,000 order with 2,000 points spent earns on ₺2,000, and
+    one paid in full with points earns on nothing. The band and the annual
+    ceiling are judged on this too, so an order the points bring under the
+    band counts toward the annual bonus instead.
+    """
+    return net_paid(order.total_amount, order.discount_amount or ZERO)
+
+
+def _milestone_amount():
+    """`earning_base` in SQL, for the annual bonus's sum: what was paid for an
+    order's goods from NET_EARNING_SINCE on, its goods' total before that."""
+    paid = func.greatest(Order.total_amount - func.coalesce(Order.discount_amount, 0), 0)
+    return case((Order.paid_at >= NET_EARNING_SINCE, paid), else_=Order.total_amount)
 
 
 @dataclass
@@ -158,14 +195,17 @@ async def milestone_progress(
     One indexed SUM over the customer's paid orders since the later of
     "`annual_period_days` ago" and their last bonus — so spending that earned a
     bonus never counts toward another, and spending older than the window drops
-    out of it. Orders at or above `annual_order_ceiling` are left out.
+    out of it. Orders at or above `annual_order_ceiling` are left out. Each
+    order counts what was paid for its goods (`earning_base`; see
+    NET_EARNING_SINCE for orders paid before the rule).
     """
     now = now or datetime.now(timezone.utc)
     window_start = now - timedelta(days=loyalty.annual_period_days)
     last = await _last_bonus(db, user_id)
     restarted = last is not None and last > window_start
     since = last if restarted else window_start
-    stmt = select(func.coalesce(func.sum(Order.total_amount), 0)).where(
+    amount = _milestone_amount()
+    stmt = select(func.coalesce(func.sum(amount), 0)).where(
         Order.user_id == user_id,
         Order.status.in_(PAID_STATUSES),
         # A branch's or test account's order is no spending (Order.counts_as_sale).
@@ -174,7 +214,7 @@ async def milestone_progress(
         Order.paid_at <= now,
     )
     if loyalty.annual_order_ceiling:
-        stmt = stmt.where(Order.total_amount < loyalty.annual_order_ceiling)
+        stmt = stmt.where(amount < loyalty.annual_order_ceiling)
     spent = await db.scalar(stmt)
     return MilestoneProgress(
         spent=Decimal(spent).quantize(Decimal("0.01")),
@@ -193,7 +233,9 @@ async def award_for_paid_order(db: AsyncSession, order: Order, now: datetime) ->
 
     The rules are the live store parameters: nothing at all while the program
     is switched off; the standard award for an order inside the band; and the
-    annual bonus when this order brings the rolling spend to the target.
+    annual bonus when this order brings the rolling spend to the target. Both
+    go by `earning_base`, the money paid for the goods: spending Sultan Puan
+    does not stop an order from earning, it earns on what is left to pay.
 
     Points belong to the Perakende price list, Bireysel or Kurumsal; a Kafe,
     Toptan or Bayi account earns none — see ``app.services.perks.loyalty_perks``. Loading the buyer here rather than taking it as an
@@ -219,7 +261,8 @@ async def award_for_paid_order(db: AsyncSession, order: Order, now: datetime) ->
     if already is not None:
         return 0, 0
 
-    standard = loyalty.points_for(order.total_amount)
+    base = earning_base(order)
+    standard = loyalty.points_for(base)
     if standard:
         rate = f"{loyalty.base_rate * 100:.2f}".rstrip("0").rstrip(".")
         db.add(LoyaltyLedger(
@@ -230,7 +273,7 @@ async def award_for_paid_order(db: AsyncSession, order: Order, now: datetime) ->
         ))
 
     bonus = 0
-    if loyalty.annual_bonus_points and loyalty.counts_toward_milestone(order.total_amount):
+    if loyalty.annual_bonus_points and base > 0 and loyalty.counts_toward_milestone(base):
         progress = await milestone_progress(db, order.user_id, loyalty, now)  # includes this order
         if progress.spent >= progress.target:
             bonus = loyalty.annual_bonus_points

@@ -82,7 +82,7 @@ from app.services.store_parameters import (
 from app.services.exchange_rates import Rates, RatesUnavailable, cached_rates, get_rates
 from app.services.flash_sales import discounted_price, live_flash_sales
 from app.services.loyalty_service import get_user_loyalty_balance
-from app.services.wallet import points_for
+from app.services.wallet import net_paid, points_for
 from app.services.pricing_engine import calculate_line_total, pick_price_row, to_try
 from app.services.tier_access import RESTRICTED_MESSAGE, hidden_product_ids, restrictions_for
 
@@ -375,7 +375,6 @@ class CheckoutEngine:
             discount_rate, discount_amount = self.apply_segment_havale(
                 items, segment_code, subtotal, payment_method, params
             )
-        loyalty_points = self.calculate_loyalty_earnings(subtotal, params.loyalty) if loyalty else 0
 
         # Points redemption: validate and cap
         points_discount = Decimal("0.00")
@@ -398,6 +397,15 @@ class CheckoutEngine:
         net_total = (
             subtotal + shipping.cost - volume_amount - discount_amount - points_discount
         ).quantize(Decimal("0.01"))
+        # Earned on what is paid for the goods once every discount and the points
+        # spent are off (`wallet.earning_base`, which grants them): never shipping.
+        loyalty_points = (
+            self.calculate_loyalty_earnings(
+                net_paid(subtotal, volume_amount + discount_amount + points_discount), params.loyalty
+            )
+            if loyalty
+            else 0
+        )
 
         return CartResult(
             items=items,

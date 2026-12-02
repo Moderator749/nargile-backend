@@ -241,7 +241,9 @@ async def test_calculate_cart_bank_transfer_5pct(
     admin_user: User,
     catalog: tuple[ProductVariant, ProductVariant],
 ):
-    """4 x 5000 TRY = 20,000 → bank transfer 5% discount, free shipping, 2000 pts."""
+    """4 x 5000 TRY = 20,000 → bank transfer 5% discount, free shipping. Sultan
+    Puan goes by what is paid for the goods: ₺19,000, under the ₺20,000 band, so
+    none (it counts toward the annual bonus instead)."""
     normal_v, _ = catalog
     resp = await client.post(
         "/api/v1/orders/calculate-cart",
@@ -257,7 +259,7 @@ async def test_calculate_cart_bank_transfer_5pct(
     assert Decimal(data["discount_rate"]) == Decimal("0.05")
     assert Decimal(data["discount_amount"]) == Decimal("1000.00")
     assert Decimal(data["cargo_cost"]) == Decimal("0.00")
-    assert data["loyalty_points_to_earn"] == 2000
+    assert data["loyalty_points_to_earn"] == 0
     assert "image_url" in data["items"][0]  # the cart shows product photos
 
 
