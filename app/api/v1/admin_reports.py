@@ -6,6 +6,7 @@ category (with its subcategories) and a brand — and reads them the same way
 (see app.services.reports).
 """
 
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
@@ -22,6 +23,7 @@ from app.models.order import PaymentMethod
 from app.models.user import SegmentType, User
 from app.schemas.reports import (
     MissingCostRow,
+    OutOfStockRead,
     PaymentMethodRow,
     ProfitRow,
     SegmentRow,
@@ -30,6 +32,8 @@ from app.schemas.reports import (
     TierMarginRow,
     TopRow,
     TrendRead,
+    ViewedPagesRead,
+    ViewedProductsRead,
 )
 from app.services import reports
 from app.services.report_export import Column, workbook
@@ -146,10 +150,26 @@ async def missing_costs(f: Filters, _admin: Admin, db: Db, limit: Limit = 200):
     return await reports.missing_costs(db, f, await current_rates(), now=datetime.now(TR), limit=limit)
 
 
+@router.get("/out-of-stock", response_model=OutOfStockRead)
+async def out_of_stock(f: Filters, _admin: Admin, db: Db, limit: Annotated[int, Query(ge=1, le=1000)] = 300):
+    return await reports.out_of_stock(db, f, now=datetime.now(TR), limit=limit)
+
+
+@router.get("/viewed-products", response_model=ViewedProductsRead)
+async def viewed_products(f: Filters, _admin: Admin, db: Db, limit: Limit = 50):
+    return await reports.viewed_products(db, f, await current_rates(), limit=limit)
+
+
+@router.get("/viewed-pages", response_model=ViewedPagesRead)
+async def viewed_pages(f: Filters, _admin: Admin, db: Db, limit: Limit = 50):
+    return await reports.viewed_pages(db, f, limit=limit)
+
+
 # ── Excel'e Aktar ────────────────────────────────────────────────────────────
 
 Report = Literal[
-    "trend", "segments", "top", "slow-movers", "payment-methods", "profitability", "tier-margins", "missing-costs"
+    "trend", "segments", "top", "slow-movers", "payment-methods", "profitability", "tier-margins", "missing-costs",
+    "out-of-stock", "viewed-products", "viewed-pages",
 ]
 BY_LABELS = {"product": "Ürün", "category": "Kategori", "brand": "Marka"}
 TOP_TITLES = {
@@ -161,7 +181,7 @@ TOP_TITLES = {
 
 # Reports about the catalog as it is today: the period, the customer group and
 # the payment method do not reach them, so their files do not claim them.
-AS_OF_TODAY = {"slow-movers", "tier-margins", "missing-costs"}
+AS_OF_TODAY = {"slow-movers", "tier-margins", "missing-costs", "out-of-stock"}
 
 
 async def _describe(db: AsyncSession, f: ReportFilters, *, as_of_today: bool = False) -> str:
@@ -249,6 +269,38 @@ MISSING_COLUMNS = [
     Column("Son 90 Gün Adet", lambda r: r.sold_quantity_90d, "int"),
     Column("Son 90 Gün Ciro", lambda r: r.revenue_90d, "money"),
 ]
+OUT_OF_STOCK_COLUMNS = [
+    Column("Ürün Kodu", lambda r: r.code),
+    Column("Stok Kodu (SKU)", lambda r: r.sku),
+    Column("Ürün", lambda r: r.name),
+    Column("Renk / Varyant", lambda r: r.variant or "Standart"),
+    Column("Kategori", lambda r: r.category),
+    Column("Marka", lambda r: r.brand),
+    Column("Stok", lambda r: r.stock, "int"),
+    Column("Son 30 Gün Adet", lambda r: r.sold_30d, "int"),
+    Column("Son 90 Gün Adet", lambda r: r.sold_90d, "int"),
+    Column("Son 90 Gün Sipariş", lambda r: r.orders_90d, "int"),
+    Column("Son Satış", lambda r: r.last_sold_at, "datetime"),
+]
+VIEWED_PRODUCT_COLUMNS = [
+    Column("Ürün Kodu", lambda r: r.code),
+    Column("Ürün", lambda r: r.name),
+    Column("Kategori", lambda r: r.category),
+    Column("Marka", lambda r: r.brand),
+    Column("Yayında", lambda r: r.is_published, "bool"),
+    Column("Stok", lambda r: r.stock, "int"),
+    Column("Görüntülenme", lambda r: r.views, "int"),
+    Column("Sipariş", lambda r: r.orders, "int"),
+    Column("Satılan Adet", lambda r: r.quantity, "int"),
+    Column("Dönüşüm", lambda r: r.conversion_percent, "percent"),
+]
+PAGE_KINDS = {"category": "Kategori", "brand": "Marka", "page": "Sayfa"}
+VIEWED_PAGE_COLUMNS = [
+    Column("Tür", lambda r: PAGE_KINDS[r.kind]),
+    Column("Sayfa", lambda r: r.title),
+    Column("Adres", lambda r: r.path),
+    Column("Görüntülenme", lambda r: r.views, "int"),
+]
 PAYMENT_COLUMNS = [
     Column("Ödeme Yöntemi", lambda r: PAYMENT_LABELS[r.payment_method]),
     Column("Verilen Sipariş", lambda r: r.placed, "int"),
@@ -290,6 +342,10 @@ async def export(
 ):
     rates = await current_rates()
     now = datetime.now(TR)
+    if report == "viewed-pages":
+        # Pages are not narrowed by a group, a payment, a category or a brand:
+        # the file must not claim they were.
+        f = replace(f, segment=None, payment_method=None, category_id=None, brand_id=None)
     if report == "trend":
         data = await reports.trend(db, f, rates)
         title, rows = "Satış Trendi", data.points
@@ -324,15 +380,28 @@ async def export(
         rows = await reports.tier_margins(
             db, f, rates, threshold=threshold, only_alerts=only_alerts, limit=EXPORT_LIMIT
         )
-    else:
+    elif report == "missing-costs":
         title, columns = "Maliyeti Eksik Ürünler", MISSING_COLUMNS
         rows = await reports.missing_costs(db, f, rates, now=now, limit=EXPORT_LIMIT)
+    elif report == "out-of-stock":
+        title, columns = "Stoğu Biten Ürünler", OUT_OF_STOCK_COLUMNS
+        rows = (await reports.out_of_stock(db, f, now=now, limit=EXPORT_LIMIT)).rows
+    elif report == "viewed-products":
+        title, columns = "En Çok Görüntülenen Ürünler", VIEWED_PRODUCT_COLUMNS
+        rows = (await reports.viewed_products(db, f, rates, limit=EXPORT_LIMIT)).rows
+    else:
+        title, columns = "En Çok Ziyaret Edilen Sayfalar", VIEWED_PAGE_COLUMNS
+        rows = (await reports.viewed_pages(db, f, limit=EXPORT_LIMIT)).rows
 
     subtitle = await _describe(db, f, as_of_today=report in AS_OF_TODAY)
     if report in ("profitability", "tier-margins"):
         subtitle += f" · Marj eşiği: %{threshold}"
     if report == "missing-costs":
         subtitle += " · Satışlar: son 90 gün"
+    if report == "out-of-stock":
+        subtitle += " · Yayındaki ürünlerin satıştaki renkleri · Satışlar: son 30 / 90 gün"
+    if report in ("viewed-products", "viewed-pages"):
+        subtitle += " · Görüntülenme: sitenin kendi sayacı (botlar ve yenilemeler hariç)"
     content = workbook(title, subtitle, columns, rows)
     dates = f"{now:%Y%m%d}" if report in AS_OF_TODAY else f"{f.date_from:%Y%m%d}-{f.date_to:%Y%m%d}"
     filename = f"rapor-{report}-{dates}.xlsx"

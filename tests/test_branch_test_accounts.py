@@ -132,7 +132,10 @@ async def test_branch_sales_stay_out_of_the_dashboard_reports_and_bestsellers(
     day1, summary1, best = await figures()
     assert day1["order_count"] == day0["order_count"]
     assert Decimal(day1["order_total"]) == Decimal(day0["order_total"])
+    # Not a figure moves; the summary only counts it among the orders it leaves out.
+    excluded0, excluded1 = summary0.pop("excluded"), summary1.pop("excluded")
     assert summary1 == summary0
+    assert excluded1["orders"] == excluded0["orders"] + 1
     assert str(product_id) not in best
 
 

@@ -17,18 +17,22 @@ from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Numeric, and_, case, distinct, exists, func, literal, literal_column, or_, select
+from sqlalchemy import Numeric, String, and_, cast, case, distinct, exists, func, literal, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.brand import Brand
 from app.models.catalog import Category, CurrencyType, Inventory, Product, ProductVariant, VariantPrice
 from app.models.order import PAID_STATUSES, PENDING_STATUSES, Order, OrderItem, OrderStatus, PaymentMethod
 from app.models.user import CustomerSegment, SegmentType
+from app.models.analytics import PageViewCount
 from app.schemas.reports import (
+    ExcludedOrders,
     Granularity,
     KpiChanges,
     Kpis,
     MissingCostRow,
+    OutOfStockRead,
+    OutOfStockRow,
     PaymentMethodRow,
     Period,
     ProfitRow,
@@ -40,10 +44,15 @@ from app.schemas.reports import (
     TopRow,
     TrendPoint,
     TrendRead,
+    ViewedPageRow,
+    ViewedPagesRead,
+    ViewedProductRow,
+    ViewedProductsRead,
 )
 from app.services.categories import category_subtree_ids, products_in
 from app.services.checkout_engine import CENTRAL_STOCK, HAVALE_SWITCH
 from app.services.exchange_rates import RatesUnavailable, get_rates
+from app.services.page_views import page_label
 from app.services.store_parameters import load_parameters
 
 TR = ZoneInfo("Europe/Istanbul")
@@ -244,6 +253,33 @@ async def kpis(db: AsyncSession, f: ReportFilters, rates: dict[str, Decimal]) ->
     )
 
 
+async def excluded_orders(db: AsyncSession, f: ReportFilters) -> ExcludedOrders:
+    """The "Şube / Test" orders paid in the period, under the same filters
+    (a category or brand: those with a line of it)."""
+    q = select(func.count(), func.sum(Order.total_amount - Order.discount_amount)).where(
+        Order.status.in_(PAID_STATUSES),
+        Order.is_quote.is_(False),
+        Order.exclude_from_stock_and_reports.is_(True),
+        Order.paid_at >= f.start,
+        Order.paid_at < f.end,
+    )
+    if f.segment is not None:
+        q = q.where(func.coalesce(Order.segment_code, SegmentType.RETAIL) == f.segment)
+    if f.payment_method is not None:
+        q = q.where(Order.payment_method == f.payment_method)
+    if catalog := _catalog_filters(f):
+        q = q.where(
+            exists(
+                select(OrderItem.id)
+                .join(ProductVariant, ProductVariant.id == OrderItem.variant_id)
+                .join(Product, Product.id == ProductVariant.product_id)
+                .where(OrderItem.order_id == Order.id, *catalog)
+            )
+        )
+    count, amount = (await db.execute(q)).one()
+    return ExcludedOrders(orders=count or 0, amount=_money(amount))
+
+
 async def summary(db: AsyncSession, f: ReportFilters, rates: dict[str, Decimal]) -> SummaryRead:
     before = f.previous()
     now, then = await kpis(db, f, rates), await kpis(db, before, rates)
@@ -265,6 +301,7 @@ async def summary(db: AsyncSession, f: ReportFilters, rates: dict[str, Decimal])
             recovered_revenue=_change(now.recovered_revenue, then.recovered_revenue),
             margin_points=margin_points,
         ),
+        excluded=await excluded_orders(db, f),
     )
 
 
@@ -715,3 +752,180 @@ async def tier_margins(
             out.append(row)
     out.sort(key=lambda r: (r.lowest_margin_percent is None, r.lowest_margin_percent or 0, r.name))
     return out[:limit]
+
+
+# ── Stoğu Biten Ürünler ──────────────────────────────────────────────────────
+
+
+def _variant_demand(now: datetime):
+    """Per variant: units sold in the last 30 and 90 days, the orders of the
+    last 90, and the last time it sold at all."""
+    since30, since90 = now - timedelta(days=30), now - timedelta(days=90)
+    return (
+        select(
+            OrderItem.variant_id.label("variant_id"),
+            func.coalesce(func.sum(OrderItem.quantity).filter(Order.paid_at >= since30), 0).label("sold_30d"),
+            func.coalesce(func.sum(OrderItem.quantity).filter(Order.paid_at >= since90), 0).label("sold_90d"),
+            func.count(distinct(Order.id)).filter(Order.paid_at >= since90).label("orders_90d"),
+            func.max(Order.paid_at).label("last_sold_at"),
+        )
+        .join(Order, Order.id == OrderItem.order_id)
+        .where(Order.status.in_(PAID_STATUSES), Order.counts_as_sale(), Order.paid_at.is_not(None))
+        .group_by(OrderItem.variant_id)
+        .subquery("demand")
+    )
+
+
+async def out_of_stock(db: AsyncSession, f: ReportFilters, *, now: datetime, limit: int) -> OutOfStockRead:
+    """Every colour on sale with nothing in the central stock — the same test
+    as the storefront's "Tükendi" (checkout_engine.stock_on_hand) — the ones
+    that were selling fastest first, so they are restocked first."""
+    demand = _variant_demand(now)
+    on_hand = func.coalesce(Inventory.quantity, 0)
+    sold_30d = func.coalesce(demand.c.sold_30d, 0)
+    sold_90d = func.coalesce(demand.c.sold_90d, 0)
+    q = (
+        select(
+            Product.id, ProductVariant.id, Product.base_code, ProductVariant.sku, Product.name,
+            ProductVariant.color_name, Category.name, Brand.name, Product.slug, on_hand,
+            sold_30d, sold_90d, func.coalesce(demand.c.orders_90d, 0), demand.c.last_sold_at,
+            func.count().over().label("total"),
+        )
+        .join(Product, Product.id == ProductVariant.product_id)
+        .outerjoin(
+            Inventory, and_(Inventory.variant_id == ProductVariant.id, Inventory.warehouse_type == CENTRAL_STOCK)
+        )
+        .outerjoin(demand, demand.c.variant_id == ProductVariant.id)
+        .outerjoin(Category, Category.id == Product.category_id)
+        .outerjoin(Brand, Brand.id == Product.brand_id)
+        .where(
+            Product.is_published.is_(True),
+            Product.is_deleted.is_(False),
+            ProductVariant.is_active.is_(True),
+            on_hand <= 0,
+            *_catalog_filters(f),
+        )
+        .order_by(
+            sold_30d.desc(), sold_90d.desc(), demand.c.last_sold_at.desc().nulls_last(),
+            Product.name, ProductVariant.sku,
+        )
+        .limit(limit)
+    )
+    rows, total = [], 0
+    for pid, vid, code, sku, name, colour, category, brand, slug, stock, s30, s90, orders, last, total in (
+        await db.execute(q)
+    ).all():
+        rows.append(OutOfStockRow(
+            product_id=pid, variant_id=vid, code=code, sku=sku, name=name, variant=colour, category=category,
+            brand=brand, slug=slug, stock=stock, sold_30d=s30, sold_90d=s90, orders_90d=orders, last_sold_at=last,
+        ))
+    return OutOfStockRead(total=total, rows=rows)
+
+
+# ── En Çok İlgi Gören Sayfa ve Ürünler ───────────────────────────────────────
+
+
+def _views_in(f: ReportFilters, *kinds: str):
+    return (
+        PageViewCount.kind.in_(kinds),
+        PageViewCount.day >= f.date_from,
+        PageViewCount.day <= f.date_to,
+    )
+
+
+async def _tracking_since(db: AsyncSession):
+    return await db.scalar(select(func.min(PageViewCount.day)))
+
+
+async def viewed_products(
+    db: AsyncSession, f: ReportFilters, rates: dict[str, Decimal], *, limit: int
+) -> ViewedProductsRead:
+    """The products whose pages were opened most in the period, with the paid
+    orders that had them in the same period (and the customer group and
+    payment method filters), and what is in stock today."""
+    views = (
+        select(PageViewCount.ref.label("ref"), func.sum(PageViewCount.views).label("views"))
+        .where(*_views_in(f, "product"))
+        .group_by(PageViewCount.ref)
+        .subquery("views")
+    )
+    lines = sold_lines(f, rates)
+    sold = (
+        select(
+            lines.c.product_id,
+            func.count(distinct(lines.c.order_id)).label("orders"),
+            func.sum(lines.c.quantity).label("quantity"),
+        )
+        .group_by(lines.c.product_id)
+        .subquery("sold")
+    )
+    stock = _stock(rates)
+    q = (
+        select(
+            Product.id, Product.base_code, Product.name, Product.slug, Category.name, Brand.name,
+            Product.is_published, func.coalesce(stock.c.stock, 0), views.c.views,
+            func.coalesce(sold.c.orders, 0), func.coalesce(sold.c.quantity, 0),
+        )
+        .join(views, views.c.ref == cast(Product.id, String))
+        .outerjoin(stock, stock.c.product_id == Product.id)
+        .outerjoin(sold, sold.c.product_id == Product.id)
+        .outerjoin(Category, Category.id == Product.category_id)
+        .outerjoin(Brand, Brand.id == Product.brand_id)
+        .where(*_catalog_filters(f))
+        .order_by(views.c.views.desc(), func.coalesce(sold.c.orders, 0).desc(), Product.name)
+        .limit(limit)
+    )
+    rows = [
+        ViewedProductRow(
+            product_id=pid, code=code, name=name, slug=slug, category=category, brand=brand,
+            is_published=published, stock=units, views=seen, orders=orders, quantity=qty,
+            conversion_percent=_percent(orders, seen),
+        )
+        for pid, code, name, slug, category, brand, published, units, seen, orders, qty in (await db.execute(q)).all()
+    ]
+    total = await db.scalar(
+        select(func.coalesce(func.sum(PageViewCount.views), 0))
+        .select_from(PageViewCount)
+        .join(Product, cast(Product.id, String) == PageViewCount.ref)
+        .where(*_views_in(f, "product"), *_catalog_filters(f))
+    )
+    return ViewedProductsRead(tracking_since=await _tracking_since(db), total_views=total or 0, rows=rows)
+
+
+async def viewed_pages(db: AsyncSession, f: ReportFilters, *, limit: int) -> ViewedPagesRead:
+    """Category, brand and the shop's own pages, most opened first. Product
+    pages are the other report; the category and brand filters do not apply."""
+    kinds = ("category", "brand", "page")
+    q = (
+        select(PageViewCount.kind, PageViewCount.ref, func.sum(PageViewCount.views).label("views"))
+        .where(*_views_in(f, *kinds))
+        .group_by(PageViewCount.kind, PageViewCount.ref)
+        .order_by(func.sum(PageViewCount.views).desc(), PageViewCount.kind, PageViewCount.ref)
+        .limit(limit)
+    )
+    found = (await db.execute(q)).all()
+    ids = {kind: [int(ref) for k, ref, _ in found if k == kind and ref.isdigit()] for kind in ("category", "brand")}
+    categories = (
+        {cid: (name, slug) for cid, name, slug in (
+            await db.execute(select(Category.id, Category.name, Category.slug).where(Category.id.in_(ids["category"])))
+        ).all()}
+        if ids["category"] else {}
+    )
+    brands = (
+        {bid: (name, slug) for bid, name, slug in (
+            await db.execute(select(Brand.id, Brand.name, Brand.slug).where(Brand.id.in_(ids["brand"])))
+        ).all()}
+        if ids["brand"] else {}
+    )
+    rows = []
+    for kind, ref, views in found:
+        if kind == "page":
+            rows.append(ViewedPageRow(kind="page", path=ref, title=page_label(ref), views=views))
+            continue
+        known = (categories if kind == "category" else brands).get(int(ref)) if ref.isdigit() else None
+        if known is None:
+            continue  # removed since
+        name, slug = known
+        rows.append(ViewedPageRow(kind=kind, path=f"/{slug}", title=name, views=views))
+    total = await db.scalar(select(func.coalesce(func.sum(PageViewCount.views), 0)).where(*_views_in(f, *kinds)))
+    return ViewedPagesRead(tracking_since=await _tracking_since(db), total_views=total or 0, rows=rows)

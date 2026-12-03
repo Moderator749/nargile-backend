@@ -52,12 +52,23 @@ class KpiChanges(BaseModel):
     margin_points: Decimal | None
 
 
+class ExcludedOrders(BaseModel):
+    """Paid orders of "Şube / Test" accounts in the period: left out of every
+    figure on purpose (Order.counts_as_sale), counted here so a quiet period
+    does not read as a broken report."""
+
+    orders: int
+    # What they came to: goods after discounts, VAT included, shipping left out.
+    amount: Decimal
+
+
 class SummaryRead(BaseModel):
     period: Period
     previous_period: Period
     current: Kpis
     previous: Kpis
     changes: KpiChanges
+    excluded: ExcludedOrders
 
 
 Granularity = Literal["hour", "day", "week"]
@@ -178,3 +189,77 @@ class MissingCostRow(BaseModel):
     # Sold in the last 90 days: which gaps matter most.
     sold_quantity_90d: int
     revenue_90d: Decimal
+
+
+# ── Stoğu Biten Ürünler ──────────────────────────────────────────────────────
+
+
+class OutOfStockRow(BaseModel):
+    """A colour on sale (published product, active variant) with nothing in
+    the central stock, and how fast it was selling."""
+
+    product_id: uuid.UUID
+    variant_id: uuid.UUID
+    code: str
+    sku: str
+    name: str
+    # The colour; None for a product's single "Standart" variant.
+    variant: str | None
+    category: str | None
+    brand: str | None
+    slug: str
+    # What the central stock holds: 0, or below 0 when oversold.
+    stock: int
+    sold_30d: int
+    sold_90d: int
+    orders_90d: int
+    last_sold_at: datetime | None
+
+
+class OutOfStockRead(BaseModel):
+    # Every match, though `rows` stops at the limit.
+    total: int
+    rows: list[OutOfStockRow]
+
+
+# ── En Çok İlgi Gören Sayfa ve Ürünler ───────────────────────────────────────
+
+
+class ViewedProductRow(BaseModel):
+    product_id: uuid.UUID
+    code: str
+    name: str
+    slug: str
+    category: str | None
+    brand: str | None
+    is_published: bool
+    # Units in the central stock today, across its colours on sale.
+    stock: int
+    views: int
+    # Paid orders in the period that had it, and the units in them.
+    orders: int
+    quantity: int
+    # orders / views; None without views.
+    conversion_percent: Decimal | None
+
+
+class ViewedPageRow(BaseModel):
+    kind: Literal["category", "brand", "page"]
+    path: str
+    title: str
+    views: int
+
+
+class ViewsMeta(BaseModel):
+    # The first day anything was counted; None until the first view.
+    tracking_since: date | None
+    # Every view of this kind in the period, beyond the rows shown.
+    total_views: int
+
+
+class ViewedProductsRead(ViewsMeta):
+    rows: list[ViewedProductRow]
+
+
+class ViewedPagesRead(ViewsMeta):
+    rows: list[ViewedPageRow]
