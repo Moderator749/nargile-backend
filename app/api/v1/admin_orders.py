@@ -583,7 +583,7 @@ async def ship_order(
         except shipping.ShippingError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         order.cargo_key = key
-        order.carrier_status, order.carrier_status_text = "NOP", "Gönderi kaydı açıldı; kargo şubeye teslim edilmeyi bekliyor."
+        order.carrier_status, order.carrier_status_text = "NOP", "Gönderi kaydı açıldı; kargoya verilmesi bekleniyor."
         order.carrier_synced_at = now
         code = None  # Yurtiçi's own number comes with the sync, once the label is scanned.
         order.carrier = carrier
