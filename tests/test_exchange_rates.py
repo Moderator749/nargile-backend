@@ -129,3 +129,54 @@ async def test_a_database_failure_never_costs_the_rates(snapshots: AsyncSession,
     monkeypatch.setattr(service, "_sessions", broken)
     monkeypatch.setattr(service, "_fetch", _tcmb(TODAY))
     assert await service.get_rates() == TODAY
+
+
+# ── A new bulletin drops the storefront's cached prices ──────────────────────
+
+TOMORROW = Rates(bulletin_date=date(2026, 10, 31), try_per_unit={"USD": Decimal("49.6000"), "EUR": Decimal("57.5000")})
+
+
+@pytest.fixture
+def refreshes(monkeypatch):
+    from app.services import storefront_cache
+
+    asked: list[int] = []
+    monkeypatch.setattr(storefront_cache, "request_refresh", lambda: asked.append(1))
+    return asked
+
+
+async def test_new_rates_drop_the_storefront_cache(snapshots: AsyncSession, monkeypatch, refreshes):
+    monkeypatch.setattr(service, "_fetch", _tcmb(TODAY))
+    await service.get_rates()
+    assert refreshes == []  # the first read of a fresh database: nothing cached to be stale
+    # An hour on, TCMB has a new bulletin (MR.02-02: 24.193 TL on the shelf, 24.355 TL on the page).
+    monkeypatch.setattr(service, "_cache", (service._cache[0] - service.FRESH_FOR_S - 1, TODAY))
+    monkeypatch.setattr(service, "_fetch", _tcmb(TOMORROW))
+    assert await service.get_rates() == TOMORROW
+    assert refreshes == [1]
+
+
+async def test_same_rates_again_do_not_drop_the_cache(snapshots: AsyncSession, monkeypatch, refreshes):
+    monkeypatch.setattr(service, "_fetch", _tcmb(TODAY))
+    await service.get_rates()
+    monkeypatch.setattr(service, "_cache", (service._cache[0] - service.FRESH_FOR_S - 1, TODAY))
+    await service.get_rates()
+    # A restart reading the bulletin it kept: the cached shelves are already right.
+    monkeypatch.setattr(service, "_cache", None)
+    await service.get_rates()
+    assert refreshes == []
+
+
+async def test_a_restart_meeting_a_new_bulletin_drops_the_cache(snapshots: AsyncSession, monkeypatch, refreshes):
+    monkeypatch.setattr(service, "_fetch", _tcmb(TODAY))
+    await service.get_rates()
+    monkeypatch.setattr(service, "_cache", None)  # a deploy, while TCMB published
+    monkeypatch.setattr(service, "_fetch", _tcmb(TOMORROW))
+    await service.get_rates()
+    assert refreshes == [1]
+
+
+async def test_the_scheduled_check_survives_tcmb_down(snapshots: AsyncSession, monkeypatch, refreshes):
+    monkeypatch.setattr(service, "_fetch", _tcmb(None))
+    await service.check_for_new_bulletin()  # logged, not raised
+    assert refreshes == []

@@ -29,7 +29,7 @@ from app.core.money import format_tl
 from app.models.bank_account import BankAccount
 from app.models.order import Order, OrderStatus, PaymentMethod
 from app.models.user import User
-from app.services import mailer, sms_settings
+from app.services import mailer, payment_info, sms_settings
 from app.services.notify import dispatch
 from app.services.order_sms import _phone
 
@@ -67,7 +67,12 @@ def payable(order: Order) -> Decimal:
     return order.total_amount + (order.shipping_cost or Decimal("0")) - (order.discount_amount or Decimal("0"))
 
 
-def order_link(order: Order) -> str:
+def order_link(order: Order, user: User | None = None) -> str:
+    """Where the reminder sends the buyer: a member to the order's page (after
+    signing in), a guest — who has no password to sign in with — to the
+    signed, read-only payment summary (app.services.payment_info)."""
+    if user is not None and user.is_guest:
+        return payment_info.payment_info_link(order)
     return f"{settings.SHOP_URL.rstrip('/')}/orders/{order.id}/confirmation"
 
 
@@ -96,7 +101,7 @@ def values(order: Order, user: User, account: Account | None) -> dict[str, str]:
         "OrderNo": order.order_number,
         "Amount": format_tl(payable(order)),
         "Iban": account.line if account else "Banka bilgileri sipariş sayfanızdadır",
-        "Link": order_link(order),
+        "Link": order_link(order, user),
     }
 
 
@@ -110,7 +115,12 @@ def reminder_mail(order: Order, user: User, step: int, banks: list[Account]) -> 
         if step == 1
         else "Siparişinizin ödemesi henüz bize ulaşmadı. Ödemesi alınmayan siparişler 48 saat sonunda iptal edilir."
     )
-    link = order_link(order)
+    link = order_link(order, user)
+    # A guest's link opens the payment summary, not the order.
+    text_label, link_label = (
+        ("Ödeme bilgileriniz", "Ödeme bilgilerinizi görüntüleyin") if user.is_guest
+        else ("Siparişiniz", "Siparişinizi görüntüleyin")
+    )
     bank_text = [f"  - {a.bank} · {a.holder} · {a.iban}" for a in banks] or ["  - Sipariş sayfanızda yer alır."]
     text = "\n".join(
         [
@@ -124,7 +134,7 @@ def reminder_mail(order: Order, user: User, step: int, banks: list[Account]) -> 
             *bank_text,
             "Lütfen açıklamaya sipariş numaranızı yazınız.",
             "",
-            f"Siparişiniz: {link}",
+            f"{text_label}: {link}",
             "",
             f"{settings.SHOP_NAME}\n{settings.SHOP_URL}",
             f"Sorularınız için: {settings.SHOP_SUPPORT_PHONE}",
@@ -142,7 +152,7 @@ def reminder_mail(order: Order, user: User, step: int, banks: list[Account]) -> 
   <p>Hesap bilgileri:</p>
   <ul>{bank_html}</ul>
   <p>Lütfen açıklamaya sipariş numaranızı yazınız.</p>
-  <p><a href="{escape(link)}" style="color:#b4122b">Siparişinizi görüntüleyin →</a></p>
+  <p><a href="{escape(link)}" style="color:#b4122b">{escape(link_label)} →</a></p>
   <p><strong>{escape(settings.SHOP_NAME)}</strong><br />
     <span style="color:#6e6e73;font-size:13px">Sorularınız için: {escape(settings.SHOP_SUPPORT_PHONE)}</span></p>
 </div>"""

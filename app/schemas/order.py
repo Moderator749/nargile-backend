@@ -200,6 +200,29 @@ class OrderLookup(BaseModel):
     carrier_status_text: str | None = None
 
 
+class PaymentInfoBank(BaseModel):
+    id: int
+    bank_name: str
+    account_holder: str
+    iban: str
+    branch: str | None = None
+
+
+class PaymentInfo(BaseModel):
+    """A guest's havale summary (GET /orders/payment-info): what to pay and
+    where, and where the order stands — nothing about who ordered it, where it
+    goes or how it is invoiced (app.services.payment_info)."""
+
+    order_number: str
+    #: awaiting | paid | cancelled | other
+    state: str
+    amount: Decimal
+    #: When an unpaid transfer order is cancelled; set only while awaiting.
+    deadline: datetime | None = None
+    #: The accounts to pay into; only while awaiting.
+    banks: list[PaymentInfoBank] = []
+
+
 class OrderRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

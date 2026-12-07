@@ -10,19 +10,33 @@ from httpx import AsyncClient
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1 import products as products_api
 from app.models.catalog import Inventory, Product, ProductVariant
 from app.services.checkout_engine import CENTRAL_STOCK
 from app.models.order import Order, OrderItem, OrderStatus, PaymentMethod
 from app.models.user import User
 from tests.conftest import auth_header
 
-# Far above anything the rest of the suite sells, so these lead the list.
+# Large quantities, so a ranking mistake cannot hide behind a near tie.
 BIG = 1_000_000
 
 
+#: The "Çok Satanlar" reset as shipped, before `picks` moves it.
+SHIPPED_SINCE = products_api.BESTSELLERS_SINCE
+
+
 @pytest.fixture
-async def picks(db_session: AsyncSession, customer_user: User):
-    """Four products, each with two colours; the caller adds the orders."""
+async def picks(db_session: AsyncSession, customer_user: User, monkeypatch):
+    """Four products, each with two colours; the caller adds the orders.
+
+    The ranking counts only this fixture's orders: its reset is moved ahead to
+    a moment no other test's order has, and these orders are dated at it.
+    Without that, a product another test sold and left in stock outranks every
+    one of these (sold out goes last), and the run order decided the result
+    (five tests that passed alone and failed in the full suite, 2026-12-07).
+    """
+    since = datetime.now(timezone.utc) + timedelta(days=365)
+    monkeypatch.setattr(products_api, "BESTSELLERS_SINCE", since)
     suffix = uuid.uuid4().hex[:6]
     # Dated ahead of every other product in the suite, so they lead "newest".
     soon = datetime.now(timezone.utc) + timedelta(days=30)
@@ -45,7 +59,7 @@ async def picks(db_session: AsyncSession, customer_user: User):
             order_number=f"P-{uuid.uuid4().hex[:10]}", user_id=customer_user.id,
             total_amount=Decimal("1"), shipping_cost=Decimal("0"), discount_amount=Decimal("0"),
             payment_method=PaymentMethod.QUOTE if is_quote else PaymentMethod.BANK_TRANSFER,
-            status=status, is_quote=is_quote,
+            status=status, is_quote=is_quote, created_at=since,
         )
         db_session.add(order)
         await db_session.flush()
@@ -134,10 +148,10 @@ async def test_bestsellers_count_only_approved_or_shipped_orders(client: AsyncCl
 async def test_bestsellers_count_only_orders_placed_since_the_reset(client: AsyncClient, db_session: AsyncSession, picks):
     """The 2026-12-01 reset: an order placed before it is not in the ranking
     (and is still there, untouched); one placed at or after it is."""
-    from app.api.v1.products import BESTSELLERS_SINCE
     from sqlalchemy import select, update
 
-    assert BESTSELLERS_SINCE.isoformat() == "2026-12-01T00:00:00+03:00"
+    assert SHIPPED_SINCE.isoformat() == "2026-12-01T00:00:00+03:00"
+    BESTSELLERS_SINCE = products_api.BESTSELLERS_SINCE  # the fixture's own
     products, variants, sell = picks
     a, b, *_ = products
     await sell([(variants[a.id][0], 10 * BIG)])

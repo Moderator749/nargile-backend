@@ -14,12 +14,13 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import get_current_user, get_session_factory
 from app.core.config import settings
 from app.core.database import get_db
+from app.models.bank_account import BankAccount
 from app.models.order import Order, OrderStatus, PaymentMethod
 from app.models.user import SegmentType, User
 from app.api.v1.payments import CARD_OFF
 from app.schemas.cart import CartCalculateResponse, CartItemBreakdown, ShippingBreakdown, VolumeTier
-from app.schemas.order import CartItemInput, CheckoutRequest, OrderLookup, OrderRead
-from app.services import marketing_consent, order_lifecycle, order_sms, sms_settings
+from app.schemas.order import CartItemInput, CheckoutRequest, OrderLookup, OrderRead, PaymentInfo, PaymentInfoBank
+from app.services import marketing_consent, order_lifecycle, order_sms, payment_info, sms_settings
 from app.services.contact_phone import fill_missing_phone
 from app.services.delivery import check_delivery_address
 from app.services.checkout_engine import CheckoutEngine, shows_stock_count
@@ -417,6 +418,35 @@ async def lookup_order(
     if order is None:
         raise HTTPException(status_code=404, detail="Bu sipariş numarası ve e-posta ile eşleşen bir sipariş bulunamadı.")
     return order
+
+
+@router.get("/payment-info", response_model=PaymentInfo)
+async def guest_payment_info(
+    token: str = Query(min_length=20, max_length=120),
+    db: AsyncSession = Depends(get_db),
+):
+    """A havale order's payment summary without signing in, for the signed
+    link in a guest's reminder (app.services.payment_info). One order per
+    token, read only, and no personal detail: not the address, the phone, the
+    identity number or the invoice."""
+    order_id = payment_info.order_id_from(token)
+    order = await db.get(Order, order_id) if order_id else None
+    if order is None or not payment_info.is_transfer(order):
+        raise HTTPException(status_code=404, detail="Bu bağlantı geçersiz ya da süresi dolmuş.")
+    state = payment_info.state(order)
+    banks: list[PaymentInfoBank] = []
+    if state == "awaiting":
+        rows = await db.scalars(
+            select(BankAccount).where(BankAccount.is_active.is_(True)).order_by(BankAccount.sort_order, BankAccount.id)
+        )
+        banks = [PaymentInfoBank.model_validate(a, from_attributes=True) for a in rows]
+    return PaymentInfo(
+        order_number=order.order_number,
+        state=state,
+        amount=payment_info.payable(order),
+        deadline=payment_info.deadline(order) if state == "awaiting" else None,
+        banks=banks,
+    )
 
 
 @router.get("/{order_id}", response_model=OrderRead)

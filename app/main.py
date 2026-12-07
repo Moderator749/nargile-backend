@@ -13,7 +13,7 @@ from app.core.database import async_session
 from app.core.media_files import MediaFiles
 from app.core.media_rewrite import LocalMediaRewriteMiddleware
 from app.core.trailing_slash import StripTrailingSlashMiddleware
-from app.services import auto_translate, campaigns, indexnow, storefront_cache
+from app.services import auto_translate, campaigns, exchange_rates, indexnow, storefront_cache
 from app.services import transfer_reminders
 from app.services import stock_alerts
 from app.services.order_tasks import cancel_expired_pending_orders
@@ -80,6 +80,14 @@ async def _run_stock_alerts() -> None:
         logger.exception("Back-in-stock notices failed")
 
 
+async def _run_rates_check() -> None:
+    """Scheduled job: a new TCMB bulletin drops the storefront's cached prices."""
+    try:
+        await exchange_rates.check_for_new_bulletin()
+    except Exception:
+        logger.exception("Exchange-rate check failed")
+
+
 async def _run_campaign_resume() -> None:
     """Scheduled job: finish the e-mail campaigns a restart cut off."""
     try:
@@ -114,6 +122,7 @@ def build_scheduler() -> AsyncIOScheduler:
     scheduler.add_job(_run_campaign_resume, "interval", minutes=5, id="campaign_resume")
     scheduler.add_job(_run_transfer_reminders, "interval", minutes=10, id="transfer_reminders")
     scheduler.add_job(_run_stock_alerts, "interval", minutes=15, id="stock_alerts")
+    scheduler.add_job(_run_rates_check, "interval", minutes=15, id="rates_check")
     if auto_translate.enabled():
         scheduler.add_job(
             _run_translation_sweep,

@@ -23,13 +23,16 @@ import httpx
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.database import async_session
+from app.services import storefront_cache
 from app.services.shop_settings import read_setting, save_setting
 
 logger = logging.getLogger(__name__)
 
 TCMB_URL = "https://www.tcmb.gov.tr/kurlar/today.xml"
 CURRENCIES = ("USD", "EUR")
-FRESH_FOR_S = 60 * 60  # TCMB publishes once a day; hourly refresh is plenty
+#: TCMB publishes once a day (~15:30); read every quarter hour so a new bulletin
+#: reaches the prices, and the storefront cache, within one rates_check job.
+FRESH_FOR_S = 15 * 60
 STALE_OK_FOR_S = 48 * 60 * 60  # weekends/holidays: no new bulletin, keep the last one
 TIMEOUT_S = 5.0
 #: The shop_settings row holding the last bulletin read.
@@ -160,6 +163,24 @@ async def get_rates() -> Rates:
             raise RatesUnavailable("TCMB rates unavailable") from exc
         # Stored once per new bulletin (and once after a restart), not on every hourly read.
         if _cache is None or _cache[1] != rates:
+            # The bulletin before this one: in memory, or, just restarted, the kept one.
+            before = _cache[1] if _cache else (snap[1] if (snap := await _read_snapshot()) else None)
             await _save_snapshot(rates)
+            if before is not None and before.try_per_unit != rates.try_per_unit:
+                # Every USD/EUR-priced product now costs a different TRY figure;
+                # the storefront's cached shelves still show the old one (and the
+                # basket charges the new one): MR.02-02, 2026-12-07.
+                logger.info("New TCMB rates %s: storefront cache dropped", rates.try_per_unit)
+                storefront_cache.request_refresh()
         _cache = (now, rates)
         return rates
+
+
+async def check_for_new_bulletin() -> None:
+    """Scheduled: read the rates (TCMB at most once per FRESH_FOR_S), so a new
+    bulletin reaches the storefront's cache even on a quiet afternoon, when no
+    visitor's price lookup would ask for it."""
+    try:
+        await get_rates()
+    except RatesUnavailable:
+        logger.warning("TCMB rates unavailable on the scheduled check")

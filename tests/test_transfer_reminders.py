@@ -43,7 +43,7 @@ def outbox(monkeypatch):
     return sent
 
 
-async def _user(db: AsyncSession, segments, role=UserRole.CUSTOMER, excluded=False) -> User:
+async def _user(db: AsyncSession, segments, role=UserRole.CUSTOMER, excluded=False, guest=False) -> User:
     user = User(
         email=f"tr-{uuid.uuid4().hex[:8]}@test.com",
         hashed_password="x",
@@ -53,6 +53,7 @@ async def _user(db: AsyncSession, segments, role=UserRole.CUSTOMER, excluded=Fal
         segment_id=segments[SegmentType.RETAIL].id,
         is_active=True,
         exclude_from_stock_and_reports=excluded,
+        is_guest=guest,
     )
     db.add(user)
     await db.commit()
@@ -308,3 +309,74 @@ async def test_meta_view_not_recorded(db_session):
     chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140 Safari/537.36"
     page_views.reset_memory()
     assert await page_views.record(db_session, "/magazalar", client="173.252.83.10", user_agent=chrome) is None
+
+
+# ── A guest's link: the signed, read-only payment summary ────────────────────
+
+from app.services import payment_info  # noqa: E402
+
+
+async def test_guest_reminder_links_to_the_payment_summary(db_session, segments, factory, outbox, bank):
+    guest = await _user(db_session, segments, guest=True)
+    member = await _user(db_session, segments)
+    g_order = await _order(db_session, guest, hours_ago=2.5)
+    m_order = await _order(db_session, member, hours_ago=2.5)
+    await transfer_reminders.send_due(factory, NOON)
+    by_order = {s["meta"]["order_id"]: s["text"] for s in outbox["sms"]}
+    assert f"/order/payment-info?token={payment_info.token_for(g_order.id)}" in by_order[str(g_order.id)]
+    assert "/confirmation" not in by_order[str(g_order.id)]
+    assert f"/orders/{m_order.id}/confirmation" in by_order[str(m_order.id)]  # a member's flow unchanged
+    mail = next(m for m in outbox["mail"] if m.to == guest.email)
+    assert payment_info.token_for(g_order.id) in mail.html and "Ödeme bilgileriniz" in mail.text
+
+
+def test_tokens_name_one_order_and_cannot_be_forged():
+    a, b = uuid.uuid4(), uuid.uuid4()
+    token = payment_info.token_for(a)
+    assert payment_info.order_id_from(token) == a
+    head, sig = token.split(".")
+    other_head = payment_info.token_for(b).split(".")[0]
+    assert payment_info.order_id_from(f"{other_head}.{sig}") is None  # a's signature on b's id
+    assert payment_info.order_id_from(f"{head}.{sig[:-2]}AA") is None
+    for junk in ("", "x", "a.b", "....", f"{head}", f"{head}.!!!"):
+        assert payment_info.order_id_from(junk) is None
+
+
+async def test_payment_summary_shows_payment_facts_only(client, db_session, segments, bank):
+    guest = await _user(db_session, segments, guest=True)
+    order = await _order(db_session, guest, hours_ago=3, now=datetime.now(timezone.utc))
+    order.shipping_address = {"full_name": "Ayşe Yılmaz", "address_line": "Gizli Sk. 5", "phone": "05321234567"}
+    await db_session.commit()
+    resp = await client.get("/api/v1/orders/payment-info", params={"token": payment_info.token_for(order.id)})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert set(body) == {"order_number", "state", "amount", "deadline", "banks"}
+    assert body["order_number"] == order.order_number and body["state"] == "awaiting"
+    assert body["amount"] == "2850.00"
+    assert any(b["iban"] == bank.iban for b in body["banks"])
+    deadline = datetime.fromisoformat(body["deadline"])
+    assert timedelta(hours=44) < deadline - datetime.now(timezone.utc) < timedelta(hours=46)
+    for secret in ("Ayşe", "Gizli", "0532", guest.email):
+        assert secret not in resp.text
+
+
+@pytest.mark.parametrize(
+    ("status", "state"),
+    [(OrderStatus.APPROVED, "paid"), (OrderStatus.SHIPPED, "paid"), (OrderStatus.CANCELLED, "cancelled")],
+)
+async def test_payment_summary_after_payment_or_cancel(client, db_session, segments, bank, status, state):
+    guest = await _user(db_session, segments, guest=True)
+    order = await _order(db_session, guest, hours_ago=3, status=status)
+    body = (await client.get("/api/v1/orders/payment-info", params={"token": payment_info.token_for(order.id)})).json()
+    assert body["state"] == state and body["banks"] == [] and body["deadline"] is None
+
+
+async def test_payment_summary_refuses_bad_tokens_and_card_orders(client, db_session, segments):
+    guest = await _user(db_session, segments, guest=True)
+    order = await _order(db_session, guest, hours_ago=3)
+    forged = payment_info.token_for(uuid.uuid4()).split(".")[0] + "." + payment_info.token_for(order.id).split(".")[1]
+    assert (await client.get("/api/v1/orders/payment-info", params={"token": forged})).status_code == 404
+    order.payment_method = PaymentMethod.CREDIT_CARD
+    await db_session.commit()
+    token = payment_info.token_for(order.id)
+    assert (await client.get("/api/v1/orders/payment-info", params={"token": token})).status_code == 404
