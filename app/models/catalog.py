@@ -180,9 +180,8 @@ class Product(Base):
     gives_points: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
     # Points may be spent on it.
     can_use_points: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
-    # "Sepet Kuralı": counts as coal for the cargo rule — a cart where such products
-    # are over coal_max_ratio of the subtotal ships free only from coal_min_kg.
-    # The product's category plays no part (app.services.checkout_engine).
+    # Former "Sepet Kuralı" (the coal "%50 Kuralı"). Retired 2026-12-07: nothing
+    # reads it any more; the column is kept so no data is lost.
     is_cart_rule_applied: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sa_false())
     # "Perakende TL kuruşlu kalsın": this product's retail TL price is kept as
     # typed (7.50 stays 7.50) instead of being rounded up to whole lira by the
@@ -385,7 +384,7 @@ class ProductVariant(Base):
     cost_currency: Mapped[str] = mapped_column(
         Enum(CurrencyType), nullable=False, default=CurrencyType.TRY, server_default=CurrencyType.TRY.value
     )
-    # Weight of one unit in kg (coal's 20 kg free-shipping minimum); None = unknown.
+    # Weight of one unit in kg, where recorded; None = unknown. No shipping rule reads it.
     weight_kg: Mapped[Decimal | None] = mapped_column(Numeric(8, 3))
 
     product: Mapped[Product] = relationship(back_populates="variants")

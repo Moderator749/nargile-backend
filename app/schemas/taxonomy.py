@@ -125,7 +125,6 @@ BULK_RULE_SWITCHES = (
     "has_volume_discount",
     "gives_points",
     "can_use_points",
-    "is_cart_rule_applied",
 )
 # "KDV gösterimi" of "ERP ve Katalog Fiyatları", a column per customer group.
 BULK_ERP_DISPLAY = ("erp_display_bayi", "erp_display_toptan", "erp_display_kafe", "erp_display_perakende")
@@ -155,7 +154,6 @@ class CategoryBulkSettings(BaseModel):
     has_volume_discount: bool | None = None
     gives_points: bool | None = None
     can_use_points: bool | None = None
-    is_cart_rule_applied: bool | None = None
 
     erp_display_bayi: bool | None = None
     erp_display_toptan: bool | None = None

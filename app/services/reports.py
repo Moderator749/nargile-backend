@@ -254,12 +254,13 @@ async def kpis(db: AsyncSession, f: ReportFilters, rates: dict[str, Decimal]) ->
 
 
 async def excluded_orders(db: AsyncSession, f: ReportFilters) -> ExcludedOrders:
-    """The "Şube / Test" orders paid in the period, under the same filters
+    """The "Şube / Test" orders, and those placed from a staff account
+    (Order.placed_by_staff), paid in the period, under the same filters
     (a category or brand: those with a line of it)."""
     q = select(func.count(), func.sum(Order.total_amount - Order.discount_amount)).where(
         Order.status.in_(PAID_STATUSES),
         Order.is_quote.is_(False),
-        Order.exclude_from_stock_and_reports.is_(True),
+        or_(Order.exclude_from_stock_and_reports.is_(True), Order.placed_by_staff()),
         Order.paid_at >= f.start,
         Order.paid_at < f.end,
     )

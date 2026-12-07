@@ -4,7 +4,13 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.core.security import CUSTOMER_PASSWORD_MIN
-from app.services.sms_settings import ORDER_PLACED, ORDER_SHIPPED, unknown_placeholders
+from app.services.sms_settings import (
+    ORDER_PLACED,
+    ORDER_SHIPPED,
+    TRANSFER_REMINDER_1,
+    TRANSFER_REMINDER_2,
+    unknown_placeholders,
+)
 
 Channel = Literal["email", "sms"]
 # "all": every customer; a segment code; or "manual" (addresses typed in).
@@ -149,13 +155,20 @@ class SmsSettingsWrite(BaseModel):
     clear_password: bool = False
     order_placed: SmsTemplateIO
     order_shipped: SmsTemplateIO
+    # Absent from an older panel: the stored reminders are then kept as they are.
+    transfer_reminder_1: SmsTemplateIO | None = None
+    transfer_reminder_2: SmsTemplateIO | None = None
 
     @model_validator(mode="after")
     def _known_placeholders(self) -> "SmsSettingsWrite":
         for event, template, label in (
             (ORDER_PLACED, self.order_placed, "Sipariş alındı"),
             (ORDER_SHIPPED, self.order_shipped, "Kargoya verildi"),
+            (TRANSFER_REMINDER_1, self.transfer_reminder_1, "Havale hatırlatma (2. saat)"),
+            (TRANSFER_REMINDER_2, self.transfer_reminder_2, "Havale hatırlatma (24. saat)"),
         ):
+            if template is None:
+                continue
             unknown = unknown_placeholders(event, template.text)
             if unknown:
                 raise ValueError(f"“{label}” mesajında bilinmeyen alan: {', '.join('{' + u + '}' for u in unknown)}")
@@ -176,6 +189,8 @@ class SmsSettingsRead(BaseModel):
     provider: str
     order_placed: SmsTemplateIO
     order_shipped: SmsTemplateIO
+    transfer_reminder_1: SmsTemplateIO
+    transfer_reminder_2: SmsTemplateIO
     placeholders: dict[str, list[str]]
 
 

@@ -3,13 +3,13 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import Boolean, and_, DateTime, Enum, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, SmallInteger, and_, DateTime, select, Enum, ForeignKey, Integer, Numeric, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 from app.models.catalog import WarehouseType
-from app.models.user import SegmentType
+from app.models.user import SegmentType, User, UserRole
 
 
 class PaymentMethod(str, enum.Enum):
@@ -126,8 +126,22 @@ class Order(Base):
         """An order the shop counts in its sales — the dashboard, the reports,
         the bestsellers, the loyalty sums: not an export request (a quote) and
         not a branch's or test account's ("Şube / Test"). Status is the
-        caller's to add (paid, placed…)."""
-        return and_(cls.is_quote.is_(False), cls.exclude_from_stock_and_reports.is_(False))
+        caller's to add (paid, placed…). Nor an order placed from a staff
+        account (`placed_by_staff`): the admins' own early test orders."""
+        return and_(
+            cls.is_quote.is_(False),
+            cls.exclude_from_stock_and_reports.is_(False),
+            ~cls.placed_by_staff(),
+        )
+
+    @classmethod
+    def placed_by_staff(cls):
+        """Placed from an admin/staff account (any role but CUSTOMER). Those
+        accounts were used for the system's own test orders before a test
+        account existed, and are never a customer's: the reports leave their
+        orders out like a "Şube / Test" account's (2026-12-07). Read live
+        from the account's role, so nothing is written on the orders."""
+        return cls.user_id.in_(select(User.id).where(User.role != UserRole.CUSTOMER))
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -265,6 +279,11 @@ class Order(Base):
     # the goods less this alone (`wallet.earning_base`).
     points_discount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), default=Decimal("0.00"), server_default="0.00"
+    )
+    # The unpaid havale/EFT reminders sent (app.services.transfer_reminders):
+    # 0 none, 1 the 2nd-hour one, 2 the 24th-hour one too. Raised before sending.
+    transfer_reminders_sent: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=0, server_default="0"
     )
     # When it reached the customer: the carrier's delivery, or the hand-over at the shop.
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

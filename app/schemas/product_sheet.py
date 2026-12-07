@@ -142,8 +142,6 @@ class SheetRules(BaseModel):
     has_volume_discount: bool = True
     gives_points: bool = True
     can_use_points: bool = True
-    # "Sepet Kuralı": counts as coal for the cargo rule (see Product.is_cart_rule_applied).
-    is_cart_rule_applied: bool = False
     # "Perakende TL kuruşlu kalsın": keep this product's retail TL price as
     # typed (7.50), not rounded up to whole lira (Product.allow_retail_kurus).
     allow_retail_kurus: bool = False
@@ -254,7 +252,7 @@ class ProductSheetWrite(BaseModel):
     # The stem every colour's stock code is derived from; defaults to the product
     # code, which is what the form sends (it has no separate box for this).
     sku: str | None = Field(default=None, max_length=50)
-    # Unit weight in kg, for the coal free-shipping rule; null = not recorded.
+    # Unit weight in kg; null = not recorded.
     # Leaving the field out of a save keeps whatever is stored (the product form
     # does not edit it); sending null clears it.
     weight_kg: Decimal | None = Field(default=None, ge=0, max_digits=8, decimal_places=3)

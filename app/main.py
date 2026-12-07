@@ -14,6 +14,8 @@ from app.core.media_files import MediaFiles
 from app.core.media_rewrite import LocalMediaRewriteMiddleware
 from app.core.trailing_slash import StripTrailingSlashMiddleware
 from app.services import auto_translate, campaigns, indexnow, storefront_cache
+from app.services import transfer_reminders
+from app.services import stock_alerts
 from app.services.order_tasks import cancel_expired_pending_orders
 from app.services.shipping.sync import sync_shipments
 
@@ -51,6 +53,14 @@ async def _run_sla_check() -> None:
             logger.exception("SLA job failed")
 
 
+async def _run_transfer_reminders() -> None:
+    """Scheduled job: the 2nd- and 24th-hour unpaid havale/EFT reminders."""
+    try:
+        await transfer_reminders.send_due(async_session)
+    except Exception:
+        logger.exception("Transfer reminder job failed")
+
+
 async def _run_shipment_sync() -> None:
     """Scheduled job: Yurtiçi tracking numbers and statuses for open shipments."""
     async with async_session() as db:
@@ -60,6 +70,14 @@ async def _run_shipment_sync() -> None:
                 logger.info("Shipment sync: %d shipment(s) updated.", count)
         except Exception:
             logger.exception("Shipment sync failed")
+
+
+async def _run_stock_alerts() -> None:
+    """Scheduled job: "Gelince Haber Ver" notices still pending for a colour now in stock."""
+    try:
+        await stock_alerts.notify_back_in_stock(async_session)
+    except Exception:
+        logger.exception("Back-in-stock notices failed")
 
 
 async def _run_campaign_resume() -> None:
@@ -94,6 +112,8 @@ def build_scheduler() -> AsyncIOScheduler:
     scheduler.add_job(_run_sla_check, "interval", hours=1, id="sla_check")
     scheduler.add_job(_run_shipment_sync, "interval", hours=1, id="shipment_sync")
     scheduler.add_job(_run_campaign_resume, "interval", minutes=5, id="campaign_resume")
+    scheduler.add_job(_run_transfer_reminders, "interval", minutes=10, id="transfer_reminders")
+    scheduler.add_job(_run_stock_alerts, "interval", minutes=15, id="stock_alerts")
     if auto_translate.enabled():
         scheduler.add_job(
             _run_translation_sweep,
@@ -124,7 +144,7 @@ async def lifespan(application: FastAPI):
     scheduler.shutdown()
     logger.info("SLA scheduler stopped.")
     # A restart (every deploy) must not drop what is still gathering.
-    for pending in (indexnow.flush, storefront_cache.flush):
+    for pending in (indexnow.flush, storefront_cache.flush, stock_alerts.drain):
         try:
             await asyncio.wait_for(pending(), timeout=5)
         except Exception:  # noqa: BLE001 — both are hints; shutting down matters more

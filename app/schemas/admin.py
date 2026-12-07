@@ -69,7 +69,7 @@ class AdminVariantDetail(BaseModel):
     color_name: str | None = None
     attributes: dict | None
     cost_price: Decimal | None
-    # kg per unit (coal's 20 kg free-shipping rule); None = unknown.
+    # kg per unit, where recorded; None = unknown.
     weight_kg: Decimal | None = None
     prices: list["AdminVariantPrice"]
     inventory: list[AdminInventoryRead]

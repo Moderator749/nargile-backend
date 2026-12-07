@@ -1,5 +1,6 @@
 """SMS Ayarları: the Netgsm account the admin panel holds, and the texts of the
-order messages ("Sipariş alındı", "Kargoya verildi").
+order messages ("Sipariş alındı", "Kargoya verildi", the two "Havale ödemesi
+bekleniyor" reminders).
 
 One `shop_settings` row ("sms") as JSON, so nothing here needs a migration.
 The Netgsm password is stored encrypted (Fernet, keyed from SECRET_KEY) and is
@@ -28,17 +29,34 @@ KEY = "sms"
 
 ORDER_PLACED = "order_placed"
 ORDER_SHIPPED = "order_shipped"
-EVENTS = (ORDER_PLACED, ORDER_SHIPPED)
+# The unpaid havale/EFT reminders (app.services.transfer_reminders): the 2nd
+# and the 24th hour of the 48 the order waits for the money.
+TRANSFER_REMINDER_1 = "transfer_reminder_1"
+TRANSFER_REMINDER_2 = "transfer_reminder_2"
+EVENTS = (ORDER_PLACED, ORDER_SHIPPED, TRANSFER_REMINDER_1, TRANSFER_REMINDER_2)
+
+_REMINDER_FIELDS = ("Name", "OrderNo", "Amount", "Iban", "Link")
 
 #: What each message may say, as {Placeholder}: filled per order.
 PLACEHOLDERS: dict[str, tuple[str, ...]] = {
     ORDER_PLACED: ("Name", "OrderNo"),
     ORDER_SHIPPED: ("Name", "OrderNo", "Tracking", "Carrier"),
+    TRANSFER_REMINDER_1: _REMINDER_FIELDS,
+    TRANSFER_REMINDER_2: _REMINDER_FIELDS,
 }
 
+# Order and payment facts only: what to pay, where, for which order (4207).
 DEFAULT_TEMPLATES: dict[str, str] = {
     ORDER_PLACED: "Sayın {Name}, {OrderNo} numaralı siparişiniz alınmıştır. Bizi tercih ettiğiniz için teşekkür ederiz.",
     ORDER_SHIPPED: "Siparişiniz kargoya verilmiştir. Takip No: {Tracking}",
+    TRANSFER_REMINDER_1: (
+        "Sayın {Name}, {OrderNo} numaralı siparişinizin havale/EFT ödemesi bekleniyor. "
+        "Tutar: {Amount}. {Iban}. Açıklamaya sipariş numaranızı yazınız. Sipariş: {Link}"
+    ),
+    TRANSFER_REMINDER_2: (
+        "Sayın {Name}, {OrderNo} numaralı siparişinizin ödemesi henüz ulaşmadı. Ödenmeyen siparişler "
+        "48 saat sonunda iptal edilir. Tutar: {Amount}. {Iban}. Sipariş: {Link}"
+    ),
 }
 
 #: Netgsm's sender names (başlık) are at most 11 characters.

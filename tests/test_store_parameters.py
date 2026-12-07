@@ -38,8 +38,6 @@ PUBLIC_URL = "/api/v1/settings/parameters"
 
 CUSTOM = StoreParameters(
     free_shipping_threshold=Decimal("10000.00"),
-    coal_min_kg=Decimal("40"),
-    coal_max_ratio=Decimal("0.30"),
     bank_transfer_tiers=(Tier(Decimal("1.00"), Decimal("0.03")),),
     volume_tiers=(
         Tier(Decimal("10000.00"), Decimal("0.02")),
@@ -56,10 +54,6 @@ def _body(params: StoreParameters) -> dict:
 
     return {
         "free_shipping_threshold": str(params.free_shipping_threshold),
-        "coal_min_kg": str(params.coal_min_kg),
-        "coal_max_ratio": str(params.coal_max_ratio),
-        "coal_rule_basis": params.coal_rule_basis,
-        "coal_min_quantity": params.coal_min_quantity,
         "bank_transfer_tiers": ladder(params.bank_transfer_tiers),
         "volume_tiers": ladder(params.volume_tiers),
         "loyalty": {k: (v if isinstance(v, (bool, int)) else str(v)) for k, v in params.loyalty.__dict__.items()},
@@ -91,9 +85,8 @@ async def _cart(client: AsyncClient, user: User, variant: ProductVariant, qty: i
 
 def test_the_defaults_are_the_shops_rules():
     d = DEFAULT_PARAMETERS
-    assert (d.free_shipping_threshold, d.coal_min_kg, d.coal_max_ratio) == (
-        Decimal("3000.00"), Decimal("20"), Decimal("0.50")
-    )
+    assert d.free_shipping_threshold == Decimal("3000.00")
+    assert not any(name.startswith("coal") for name in d.__dict__)  # the coal rule is retired
     assert [(t.threshold, t.rate) for t in d.volume_tiers] == [
         (Decimal("30000.00"), Decimal("0.05")), (Decimal("50000.00"), Decimal("0.08"))
     ]
@@ -126,7 +119,11 @@ def test_an_empty_ladder_switches_the_discount_off():
     ) == (Decimal("0.00"), Decimal("0.00"))
 
 
-def test_shipping_follows_the_threshold_and_coal_rule_it_is_given():
+def test_shipping_follows_only_the_threshold_it_is_given():
+    """The coal "%50 Kuralı" is gone (2026-12-07): a cart of coal — even one
+    whose old "Sepet Kuralı" is on and whose weight is unknown — ships like
+    any other cart, by the threshold alone."""
+
     def quote(*items):
         return CheckoutEngine.quote_shipping(
             sum((i.line_total for i in items), Decimal("0")), list(items), params=CUSTOM
@@ -134,27 +131,9 @@ def test_shipping_follows_the_threshold_and_coal_rule_it_is_given():
 
     assert quote(_item("9999.99")).reason == "below_threshold"
     assert quote(_item("10000")).reason == "free"
-    # 35% coal is dominant under a 30% ratio, and 39 kg is short of 40.
-    assert quote(_item("6500"), _item("3500", coal=True, kg="1", qty=39)).reason == "coal_weight"
-    assert quote(_item("6500"), _item("3500", coal=True, kg="1", qty=40)).reason == "free"
-
-
-def test_the_fifty_percent_rule_counts_units_when_set_to_quantity():
-    """Adet: the units decide and the weight is ignored — the two minimums never both apply."""
-    by_unit = StoreParameters(**{**CUSTOM.__dict__, "coal_rule_basis": "quantity", "coal_min_quantity": 12})
-
-    def quote(*items):
-        return CheckoutEngine.quote_shipping(
-            sum((i.line_total for i in items), Decimal("0")), list(items), params=by_unit
-        )
-
-    # 1,000 kg of coal over 11 units is still short of 12 units.
-    short = quote(_item("6500"), _item("3500", coal=True, kg="100", qty=11))
-    assert (short.reason, short.coal_quantity) == ("coal_weight", 11)
-    # 12 units with no recorded weight at all: enough.
-    assert quote(_item("6500"), _item("3500", coal=True, kg=None, qty=12)).reason == "free"
-    # Below the ratio the minimum does not matter.
-    assert quote(_item("8000"), _item("2000", coal=True, qty=1)).reason == "free"
+    assert quote(_item("6500"), _item("3500", coal=True, kg="1", qty=39)).reason == "free"
+    assert quote(_item("1000"), _item("9000", coal=True, kg=None, qty=3)).reason == "free"
+    assert quote(_item("9999.99", coal=True)).reason == "below_threshold"
 
 
 # ── API ──────────────────────────────────────────────────────────────────────
@@ -207,45 +186,49 @@ async def test_an_admin_changes_the_rules_and_the_next_cart_follows(
     assert Decimal(public["free_shipping_threshold"]) == Decimal("12000.00")
 
 
-async def test_the_fifty_percent_rule_can_be_switched_to_units(
+async def test_old_coal_rows_are_ignored_and_coal_carts_follow_the_threshold(
     client: AsyncClient,
     admin_user: User,
+    db_session: AsyncSession,
     catalog: tuple[ProductVariant, ProductVariant],
 ):
-    """1 normal (₺5,000) + 19 coal (₺19,000, no weight): short by kilograms;
-    by units the minimum decides — 19 is enough for 19, not for 20."""
+    """Production still holds the retired coal_* rows in shop_settings: they
+    are read by nobody, the public parameters no longer carry them, and a
+    coal-dominant cart (1 normal ₺5,000 + 19 coal ₺19,000, weight unknown,
+    "Sepet Kuralı" column on) ships free from the threshold like any other."""
+    for key, value in {"coal_min_kg": "20", "coal_max_ratio": "0.5000", "coal_rule_basis": "kg", "coal_min_quantity": "20"}.items():
+        row = await db_session.get(ShopSetting, key)
+        if row is None:
+            db_session.add(ShopSetting(key=key, value=value))
+        else:
+            row.value = value
+    await db_session.commit()
+
     normal, coal = catalog
+    resp = await client.post(
+        "/api/v1/orders/calculate-cart",
+        headers=auth_header(admin_user),
+        json={
+            "payment_method": "CREDIT_CARD",
+            "items": [
+                {"variant_id": str(normal.id), "quantity": 1},
+                {"variant_id": str(coal.id), "quantity": 19},
+            ],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    shipping = resp.json()["shipping"]
+    assert shipping["reason"] == "free"
+    assert not any(k.startswith("coal") for k in shipping)
 
-    async def reason() -> dict:
-        resp = await client.post(
-            "/api/v1/orders/calculate-cart",
-            headers=auth_header(admin_user),
-            json={
-                "payment_method": "CREDIT_CARD",
-                "items": [
-                    {"variant_id": str(normal.id), "quantity": 1},
-                    {"variant_id": str(coal.id), "quantity": 19},
-                ],
-            },
-        )
-        assert resp.status_code == 200, resp.text
-        return resp.json()["shipping"]
-
-    assert (await reason())["reason"] == "coal_weight"  # 0 kg of 20
-
-    async def by_units(minimum: int) -> dict:
-        body = {**_body(DEFAULT_PARAMETERS), "coal_rule_basis": "quantity", "coal_min_quantity": minimum}
-        saved = await client.put(URL, headers=auth_header(admin_user), json=body)
-        assert saved.status_code == 200, saved.text
-        assert (saved.json()["coal_rule_basis"], saved.json()["coal_min_quantity"]) == ("quantity", minimum)
-        return await reason()
-
-    enough = await by_units(19)
-    assert (enough["reason"], enough["coal_rule_basis"], enough["coal_quantity"]) == ("free", "quantity", 19)
-    short = await by_units(20)
-    assert (short["reason"], short["coal_min_quantity"]) == ("coal_weight", 20)
     public = (await client.get(PUBLIC_URL)).json()
-    assert (public["coal_rule_basis"], public["coal_min_quantity"]) == ("quantity", 20)
+    assert not any(k.startswith("coal") for k in public)
+    # An old panel still sending the coal fields is not refused: they are ignored.
+    old_body = {**_body(DEFAULT_PARAMETERS), "coal_min_kg": "20", "coal_max_ratio": "0.5",
+                "coal_rule_basis": "kg", "coal_min_quantity": 20}
+    saved = await client.put(URL, headers=auth_header(admin_user), json=old_body)
+    assert saved.status_code == 200, saved.text
+    assert not any(k.startswith("coal") for k in saved.json())
 
 
 async def test_tiers_are_saved_in_order(client: AsyncClient, admin_user: User):
@@ -260,10 +243,6 @@ async def test_tiers_are_saved_in_order(client: AsyncClient, admin_user: User):
     "change",
     [
         {"free_shipping_threshold": "-1"},
-        {"coal_max_ratio": "1.5"},
-        {"coal_min_kg": "-5"},
-        {"coal_rule_basis": "litre"},
-        {"coal_min_quantity": -1},
         {"volume_tiers": [{"threshold": "30000", "rate": "1.2"}]},
         {"volume_tiers": [{"threshold": "0", "rate": "0.05"}]},
         {"volume_tiers": [{"threshold": "30000", "rate": "0.05"}, {"threshold": "30000", "rate": "0.08"}]},

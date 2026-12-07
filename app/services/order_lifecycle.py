@@ -12,6 +12,7 @@ from app.models.user import User
 from app.services.checkout_engine import CENTRAL_STOCK, stock_on_hand
 from app.services.store_parameters import StoreParameters, load_parameters
 from app.services.wallet import award_for_paid_order
+from app.services import stock_alerts
 
 
 async def mark_paid(db: AsyncSession, order: Order, now: datetime) -> tuple[int, int]:
@@ -295,10 +296,13 @@ async def _put_back(db: AsyncSession, order: Order) -> None:
             .where(Inventory.variant_id == item.variant_id, Inventory.warehouse_type == CENTRAL_STOCK)
             .with_for_update()
         )
+        before = inv.quantity if inv is not None else 0
         if inv is not None:
             inv.quantity += item.quantity
         else:  # inventory row was deleted: recreate it
             db.add(Inventory(variant_id=item.variant_id, warehouse_type=CENTRAL_STOCK, quantity=item.quantity))
+        # "Gelince Haber Ver": goods put back may end a colour's sold-out spell.
+        stock_alerts.note_stock_change(db, item.variant_id, before, before + item.quantity)
 
 
 async def _release(

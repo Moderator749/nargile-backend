@@ -141,6 +141,8 @@ async def _sms_settings_read(db: AsyncSession) -> SmsSettingsRead:
         provider=(await dispatch.sms_driver_for(db)).name,
         order_placed=templates[sms_settings.ORDER_PLACED],
         order_shipped=templates[sms_settings.ORDER_SHIPPED],
+        transfer_reminder_1=templates[sms_settings.TRANSFER_REMINDER_1],
+        transfer_reminder_2=templates[sms_settings.TRANSFER_REMINDER_2],
         placeholders={event: list(names) for event, names in sms_settings.PLACEHOLDERS.items()},
     )
 
@@ -164,10 +166,18 @@ async def put_sms_settings(
         stored.password = ""
     elif payload.password:
         stored.password = payload.password
-    stored.templates = {
-        sms_settings.ORDER_PLACED: sms_settings.SmsTemplate(payload.order_placed.enabled, payload.order_placed.text),
-        sms_settings.ORDER_SHIPPED: sms_settings.SmsTemplate(payload.order_shipped.enabled, payload.order_shipped.text),
-    }
+    stored.templates[sms_settings.ORDER_PLACED] = sms_settings.SmsTemplate(
+        payload.order_placed.enabled, payload.order_placed.text
+    )
+    stored.templates[sms_settings.ORDER_SHIPPED] = sms_settings.SmsTemplate(
+        payload.order_shipped.enabled, payload.order_shipped.text
+    )
+    for event, template in (
+        (sms_settings.TRANSFER_REMINDER_1, payload.transfer_reminder_1),
+        (sms_settings.TRANSFER_REMINDER_2, payload.transfer_reminder_2),
+    ):
+        if template is not None:
+            stored.templates[event] = sms_settings.SmsTemplate(template.enabled, template.text)
     await sms_settings.save(db, stored, admin.id)
     await db.commit()
     return await _sms_settings_read(db)

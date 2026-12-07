@@ -28,10 +28,9 @@ once per cart (see ``app.services.store_parameters``):
 - Cargo: the shop never charges carriage on the order — the cost is always ₺0.
   Free from 3,000 TRY means the shop pays the carrier; below that the shipment
   goes "karşı ödemeli" and the buyer pays the carrier on delivery (which the
-  buyer confirms with a checkbox at checkout). The 20 kg coal minimum applies
-  only to coal-dominant carts (coal, i.e. products with the "Sepet Kuralı"
-  switch on in the product form, worth more than 50% of the subtotal): those ship on the shop only from 20 kg of coal (unknown
-  weights count as 0 kg). Where hardware dominates, its margin absorbs the freight.
+  buyer confirms with a checkbox at checkout). A product with "Kargo Bedava"
+  on ships the parcel free at any total. (The old coal "%50 Kuralı" — 20 kg of
+  coal in a coal-dominant cart — was removed on 2026-12-07.)
 - The shop's own İstanbul run is free for a firm whose registered address is in
   İstanbul, from a subtotal the admin panel sets ("İstanbul içi 20000 ve üzeri
   alışverişlerde ücretsiz teslimat"; see ``app.services.shop_settings``).
@@ -181,12 +180,8 @@ class ResolvedCartItem:
     quantity: int
     line_total: Decimal = field(init=False)
     tags: list[str] = field(init=False)
-    # The product's "Sepet Kuralı" switch is on: it counts as coal for the cargo rule.
-    is_coal: bool = False
     # Charged at the product's "Fırsat" price, so the deal's stock is spent.
     offer_applied: bool = False
-    # kg per unit; None = not recorded.
-    unit_weight_kg: Decimal | None = None
     # The VAT rate (percent) the line's price includes, from its price row.
     vat_rate: Decimal = Decimal("0")
     # A B2B list buying a product with its havale switch on (HAVALE_SWITCH):
@@ -246,7 +241,7 @@ def unit_cost_try(variant: ProductVariant, rates: Rates | None) -> Decimal | Non
 # ── Shipping quote ───────────────────────────────────────────────────────────
 
 ShippingReason = Literal[
-    "free", "below_threshold", "coal_weight", "freight", "international", "tier_price"
+    "free", "below_threshold", "freight", "international", "tier_price"
 ]
 
 
@@ -255,11 +250,6 @@ class ShippingQuote:
     # Always 0.00: carriage is never added to the order. `reason` says who pays it.
     cost: Decimal
     reason: ShippingReason  # who pays the carriage and why, for the cart's explanation
-    coal_total: Decimal
-    coal_ratio: Decimal  # coal_total / subtotal, 0..1
-    coal_weight_kg: Decimal  # known coal weight in the cart
-    coal_weight_unknown: bool  # some coal in the cart has no recorded weight
-    coal_quantity: int = 0  # units (adet) of coal in the cart
 
     @property
     def free(self) -> bool:
@@ -716,17 +706,12 @@ class CheckoutEngine:
         limit the panel sets. `resolve_cart` refuses the method below that, so
         the quote only says so for its own sake. Otherwise, for a
         retail cart the shop pays from `params.free_shipping_threshold` (3,000
-        TRY by default), whether the parcel goes to a door or to a branch.
-        Exception, the "%50 Kuralı": in a coal-dominant cart (coal — products
-        with "Sepet Kuralı" on — over `coal_max_ratio` of the subtotal, 50%)
-        less than the minimum of coal goes "karşı ödemeli". The minimum is
-        `coal_min_kg` (20 kg; unknown weights count as 0 kg) or, when
-        `coal_rule_basis` is "quantity", `coal_min_quantity` units — one or the
-        other, never both. Below the ratio the minimum doesn't matter. The
-        reason is "coal_weight" either way.
+        TRY by default), whether the parcel goes to a door or to a branch —
+        coal or anything else alike (the coal "%50 Kuralı" is gone since
+        2026-12-07).
 
         A product with "Kargo Bedava" on (ResolvedCartItem.ships_free) makes a
-        retail parcel free at any total, coal or not.
+        retail parcel free at any total.
 
         Free shipping is one of the retail promotions, so ``perks=False`` — a
         B2B account — never reaches that threshold: a tier price does not
@@ -737,19 +722,6 @@ class CheckoutEngine:
         depot collects its own fee, and freight and customs abroad are quoted
         after the order. Anything the shop does not cover is paid on delivery.
         """
-        coal = [i for i in items if i.is_coal]
-        coal_total = sum((i.line_total for i in coal), Decimal("0.00"))
-        coal_ratio = (coal_total / subtotal).quantize(Decimal("0.0001")) if subtotal > 0 else Decimal("0")
-        coal_kg = sum(
-            (i.unit_weight_kg * i.quantity for i in coal if i.unit_weight_kg is not None), Decimal("0")
-        )
-        coal_quantity = sum(i.quantity for i in coal)
-        short_of_minimum = (
-            coal_quantity < params.coal_min_quantity
-            if params.coal_rule_basis == "quantity"
-            else coal_kg < params.coal_min_kg
-        )
-
         reason: ShippingReason
         if method == ShippingMethod.ISTANBUL_FREE:
             # The shop's own van: free from the limit the panel sets.
@@ -764,12 +736,10 @@ class CheckoutEngine:
         elif any(i.ships_free for i in items):
             # A product the admin ships free ("Kargo Bedava", with its "Adet
             # şartı"): the whole parcel goes on the shop, at any total and
-            # whatever coal is in it — the promise its badge makes.
+            # whatever else is in it — the promise its badge makes.
             reason = "free"
         elif subtotal < params.free_shipping_threshold:
             reason = "below_threshold"
-        elif subtotal > 0 and coal_total / subtotal > params.coal_max_ratio and short_of_minimum:
-            reason = "coal_weight"
         else:
             reason = "free"
 
@@ -777,11 +747,6 @@ class CheckoutEngine:
             # The buyer is never charged carriage here; see the class docstring.
             cost=Decimal("0.00"),
             reason=reason,
-            coal_total=coal_total,
-            coal_ratio=coal_ratio,
-            coal_weight_kg=coal_kg.quantize(Decimal("0.001")),
-            coal_weight_unknown=any(i.unit_weight_kg is None for i in coal),
-            coal_quantity=coal_quantity,
         )
 
     @staticmethod
@@ -903,8 +868,6 @@ class CheckoutEngine:
                     unit_price=charged,
                     quantity=qty,
                     offer_applied=sale_price is not None,
-                    is_coal=variant.product.is_cart_rule_applied,
-                    unit_weight_kg=variant.weight_kg,
                     vat_rate=price_row.vat_rate,
                     available=available,
                     unit_cost=unit_cost_try(variant, cost_rates),

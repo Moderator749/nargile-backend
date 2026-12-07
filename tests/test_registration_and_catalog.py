@@ -140,7 +140,7 @@ async def test_catalog_never_exposes_other_segment_prices(client: AsyncClient, p
         "sku",
         "color_name",
         "attributes",
-        # Not a price: the colour's weight, for the coal rule in a visitor's cart estimate.
+        # Not a price: the colour's recorded weight (no shipping rule reads it).
         "weight_kg",
         "price",
         "origin_price",
@@ -190,9 +190,9 @@ async def test_product_detail_404s(client: AsyncClient):
     assert (await client.get(f"/api/v1/products/{'x' * 256}")).status_code == 422
 
 
-async def test_the_catalog_says_which_products_count_as_coal(client, db_session, segments):
-    """The storefront's shipping markup promises free carriage only where the
-    cargo rule cannot take it away: it needs to know a coal product."""
+async def test_the_catalog_no_longer_flags_coal_products(client, db_session, segments):
+    """The coal "%50 Kuralı" is gone (2026-12-07): the old "Sepet Kuralı"
+    column stays in the database, but the storefront is no longer told."""
     from app.models.catalog import Product, ProductVariant
 
     product = Product(base_code=f"KMR-{uuid.uuid4().hex[:6]}", name="Kömür Testi", tags=[], is_cart_rule_applied=True)
@@ -201,4 +201,4 @@ async def test_the_catalog_says_which_products_count_as_coal(client, db_session,
     db_session.add(ProductVariant(product_id=product.id, sku=product.base_code))
     await db_session.commit()
     page = (await client.get(f"/api/v1/products/{product.id}")).json()
-    assert page["is_cart_rule_applied"] is True
+    assert "is_cart_rule_applied" not in page

@@ -72,9 +72,6 @@ class ProductRead(BaseModel):
     opportunity_color: str | None = None
     # Last edit of the product itself — the sitemap's <lastmod>.
     updated_at: datetime | None = None
-    # "Sepet Kuralı": it counts as coal for the cargo rule, so a cart of it
-    # may not ship free — what the storefront's shipping markup must not promise.
-    is_cart_rule_applied: bool = False
     # "Kargo Bedava" on the product sheet (and the Fırsat block's own, which
     # applies while the deal's price does): a retail cart holding it, at least
     # the "Adet şartı" units of it (null = any), ships free at any total
@@ -130,8 +127,7 @@ class CatalogVariantRead(BaseModel):
     # The "Renk" this variant is; null on a product with no colour axis.
     color_name: str | None = None
     attributes: dict | None
-    # Its weight in kg where the admin recorded one: a visitor's cart estimate
-    # weighs its coal by it, as checkout's "%50 Kuralı" does (none counts 0 kg).
+    # Its weight in kg where the admin recorded one (no shipping rule reads it).
     weight_kg: Decimal | None = None
     # Always TRY, because that is what the cart charges. None = not sold to this
     # segment (or its foreign price could not be converted today).

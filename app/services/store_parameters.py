@@ -1,7 +1,7 @@
 """The shop's commercial parameters ("Parametreler"), edited from the panel.
 
 These are the numbers the checkout engine used to carry as constants: the free
-shipping threshold, the coal rule, the two discount ladders — havale/EFT and
+shipping threshold, the two discount ladders — havale/EFT and
 "ciro" (volume) — and the Sultan Puan loyalty rules (``LoyaltyParameters``).
 They live in ``shop_settings``, one row per key, and are read once per cart
 calculation or order approval, so a change in the panel applies to the very
@@ -16,7 +16,6 @@ introduced this module seeds them as rows.
 import json
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Literal, get_args
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,10 +29,6 @@ from app.services.shop_settings import (
 )
 
 FREE_SHIPPING_THRESHOLD_KEY = "free_shipping_threshold"
-COAL_MIN_KG_KEY = "coal_min_kg"
-COAL_MAX_RATIO_KEY = "coal_max_ratio"
-COAL_RULE_BASIS_KEY = "coal_rule_basis"
-COAL_MIN_QUANTITY_KEY = "coal_min_quantity"
 BANK_TRANSFER_TIERS_KEY = "bank_transfer_tiers"
 VOLUME_TIERS_KEY = "volume_tiers"
 
@@ -49,18 +44,12 @@ LOYALTY_ANNUAL_CEILING_KEY = "sultan_puan_annual_order_ceiling"
 
 #: Upper bounds the panel enforces, so a slipped keypress cannot switch a rule off for good.
 AMOUNT_MAX = Decimal("10000000.00")
-KG_MAX = Decimal("10000")
-QUANTITY_MAX = 100_000
 MAX_TIERS = 10
 #: 1 Sultan Puan is worth between ₺0.01 and ₺100.
 CONVERSION_MIN = Decimal("0.01")
 CONVERSION_MAX = Decimal("100")
 BONUS_POINTS_MAX = 1_000_000
 PERIOD_DAYS_MAX = 3650
-
-
-#: What the "%50 Kuralı" minimum counts: the rule products' kilograms or their units (adet).
-CoalRuleBasis = Literal["kg", "quantity"]
 
 
 @dataclass(frozen=True)
@@ -114,12 +103,6 @@ class LoyaltyParameters:
 class StoreParameters:
     # Retail carts from this subtotal ship on the shop.
     free_shipping_threshold: Decimal
-    # "%50 Kuralı": "coal" is every product with its "Sepet Kuralı" switch on.
-    # A coal-dominant cart ships on the shop only from this much coal, when the
-    # rule counts kilograms (`coal_rule_basis` "kg").
-    coal_min_kg: Decimal
-    # Coal worth more than this share of the subtotal (0..1) makes a cart coal-dominant.
-    coal_max_ratio: Decimal
     # Havale/EFT: judged on the subtotal, applied after the volume discount.
     bank_transfer_tiers: tuple[Tier, ...]
     # "Ciro indirimi", on the subtotal.
@@ -128,11 +111,6 @@ class StoreParameters:
     # "İstanbul içi B2B ücretsiz teslimat": the subtotal from which the shop's
     # own van carries a firm's order for nothing (see ``shop_settings``).
     istanbul_free_min: Decimal = ISTANBUL_FREE_MIN_DEFAULT
-    # Whether the %50 rule's minimum is `coal_min_kg` or `coal_min_quantity`;
-    # only that one applies.
-    coal_rule_basis: CoalRuleBasis = "kg"
-    # The minimum in units (adet) of coal, when the rule counts units.
-    coal_min_quantity: int = 20
 
     def volume_rate(self, subtotal: Decimal) -> Decimal:
         return rate_for(self.volume_tiers, subtotal)
@@ -147,8 +125,6 @@ class StoreParameters:
 
 DEFAULT_PARAMETERS = StoreParameters(
     free_shipping_threshold=Decimal("3000.00"),
-    coal_min_kg=Decimal("20"),
-    coal_max_ratio=Decimal("0.50"),
     # Nothing below ₺1 (an empty cart), 5% up to ₺29,999.99, 7% from ₺30,000.
     bank_transfer_tiers=(
         Tier(Decimal("1.00"), Decimal("0.05")),
@@ -202,11 +178,6 @@ def _bool(value: str | None, default: bool) -> bool:
     return {"true": True, "false": False}.get((value or "").strip().lower(), default)
 
 
-def _basis(value: str | None, default: CoalRuleBasis) -> CoalRuleBasis:
-    found = (value or "").strip()
-    return found if found in get_args(CoalRuleBasis) else default  # type: ignore[return-value]
-
-
 def _tiers(value: str | None, default: tuple[Tier, ...]) -> tuple[Tier, ...]:
     """A stored ladder, sorted; the default if any rung of it is unusable."""
     if value is None:
@@ -236,10 +207,6 @@ def parameters_as_rows(params: StoreParameters) -> dict[str, str]:
     and is saved by ``save_parameters`` under its own key)."""
     return {
         FREE_SHIPPING_THRESHOLD_KEY: f"{params.free_shipping_threshold}",
-        COAL_MIN_KG_KEY: f"{params.coal_min_kg}",
-        COAL_MAX_RATIO_KEY: f"{params.coal_max_ratio}",
-        COAL_RULE_BASIS_KEY: params.coal_rule_basis,
-        COAL_MIN_QUANTITY_KEY: f"{params.coal_min_quantity}",
         BANK_TRANSFER_TIERS_KEY: tiers_text(params.bank_transfer_tiers),
         VOLUME_TIERS_KEY: tiers_text(params.volume_tiers),
     }
@@ -296,10 +263,6 @@ async def load_parameters(db: AsyncSession) -> StoreParameters:
         free_shipping_threshold=_decimal(
             rows.get(FREE_SHIPPING_THRESHOLD_KEY), d.free_shipping_threshold, AMOUNT_MAX
         ),
-        coal_min_kg=_decimal(rows.get(COAL_MIN_KG_KEY), d.coal_min_kg, KG_MAX),
-        coal_max_ratio=_decimal(rows.get(COAL_MAX_RATIO_KEY), d.coal_max_ratio, Decimal("1")),
-        coal_rule_basis=_basis(rows.get(COAL_RULE_BASIS_KEY), d.coal_rule_basis),
-        coal_min_quantity=_int(rows.get(COAL_MIN_QUANTITY_KEY), d.coal_min_quantity, QUANTITY_MAX),
         bank_transfer_tiers=_tiers(rows.get(BANK_TRANSFER_TIERS_KEY), d.bank_transfer_tiers),
         volume_tiers=_tiers(rows.get(VOLUME_TIERS_KEY), d.volume_tiers),
         loyalty=_loyalty(rows),

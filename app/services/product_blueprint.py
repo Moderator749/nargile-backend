@@ -41,7 +41,7 @@ from app.models.catalog import (
 from app.models.pricing import PriceImportAlias, PricingRecord
 from app.models.promotion import FlashSale
 from app.models.user import CustomerSegment, SegmentType
-from app.services import root_slugs, slug_redirects
+from app.services import root_slugs, slug_redirects, stock_alerts
 from app.services.checkout_engine import CENTRAL_STOCK, stock_on_hand
 from app.services.pricing_engine import (
     NonPositivePrice, erp_text, excl_from_incl, pick_price_row, require_positive, whole_lira,
@@ -72,7 +72,6 @@ RULE_FIELDS = (
     "has_volume_discount",
     "gives_points",
     "can_use_points",
-    "is_cart_rule_applied",
     "allow_retail_kurus",
 )
 OPPORTUNITY_FIELDS = (
@@ -471,10 +470,13 @@ async def sync_stock(db: AsyncSession, variant: ProductVariant, stock: SheetStoc
         .where(Inventory.variant_id == variant.id, Inventory.warehouse_type == CENTRAL_STOCK)
         .with_for_update()
     )
+    before = row.quantity if row is not None else 0
     if row is None:
         db.add(Inventory(variant_id=variant.id, warehouse_type=CENTRAL_STOCK, quantity=stock.quantity))
     else:
         row.quantity = stock.quantity
+    # "Gelince Haber Ver": a colour back from sold out is announced after the commit.
+    stock_alerts.note_stock_change(db, variant.id, before, stock.quantity)
 
 
 async def _sync_prices(

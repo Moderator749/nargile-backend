@@ -2,7 +2,7 @@
 
 The İstanbul delivery limit (public read; edited with the store parameters)
 and the store parameters ("Parametreler": free shipping, the İstanbul van, the
-coal rule, the havale and ciro ladders).
+havale and ciro ladders).
 Both reads are public because the storefront states these figures — beside the
 shipping option, in the free-shipping bar, under the payment method — to
 customers who are not logged in as well.

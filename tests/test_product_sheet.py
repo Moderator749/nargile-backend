@@ -59,7 +59,6 @@ def _sheet(**overrides) -> dict:
             "has_volume_discount": False,
             "gives_points": True,
             "can_use_points": False,
-            "is_cart_rule_applied": True,
         },
         "image_urls": ["https://cdn.example.com/a.jpg", "https://cdn.example.com/b.jpg"],
         "youtube_video_url": "https://youtu.be/dQw4w9WgXcQ",
@@ -127,7 +126,7 @@ async def test_sheet_save_writes_every_section(client: AsyncClient, admin_user: 
     assert sheet["stock_total"] == 10
     assert sheet["variants"][0]["stock"] == {"quantity": 10}
     assert sheet["variants"][1]["stock"] == {"quantity": 0}
-    assert sheet["rules"]["is_cart_rule_applied"] is True
+    assert "is_cart_rule_applied" not in sheet["rules"]  # the coal rule is retired
     assert sheet["rules"]["has_havale_discount"] is False
     assert sheet["rules"]["has_dealer_havale_discount"] is True
     assert sheet["rules"]["has_volume_discount"] is False

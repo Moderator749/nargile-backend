@@ -10,11 +10,8 @@ from app.services.store_parameters import (
     BONUS_POINTS_MAX,
     CONVERSION_MAX,
     CONVERSION_MIN,
-    KG_MAX,
     MAX_TIERS,
     PERIOD_DAYS_MAX,
-    QUANTITY_MAX,
-    CoalRuleBasis,
     LoyaltyParameters,
     StoreParameters,
     Tier,
@@ -87,12 +84,6 @@ class StoreParametersSchema(BaseModel):
     """
 
     free_shipping_threshold: Decimal = Field(ge=0, le=AMOUNT_MAX, decimal_places=2)
-    coal_min_kg: Decimal = Field(ge=0, le=KG_MAX, decimal_places=3)
-    # 0..1: coal worth more than this share of the subtotal triggers the "%50 Kuralı".
-    coal_max_ratio: Decimal = Field(ge=0, le=1, decimal_places=4)
-    # Which minimum the rule applies: coal_min_kg ("kg") or coal_min_quantity ("quantity").
-    coal_rule_basis: CoalRuleBasis = "kg"
-    coal_min_quantity: int = Field(default=20, ge=0, le=QUANTITY_MAX)
     bank_transfer_tiers: list[TierSchema] = Field(max_length=MAX_TIERS)
     volume_tiers: list[TierSchema] = Field(max_length=MAX_TIERS)
     loyalty: LoyaltySchema
@@ -111,10 +102,6 @@ class StoreParametersSchema(BaseModel):
     def of(cls, params: StoreParameters) -> "StoreParametersSchema":
         return cls(
             free_shipping_threshold=params.free_shipping_threshold,
-            coal_min_kg=params.coal_min_kg,
-            coal_max_ratio=params.coal_max_ratio,
-            coal_rule_basis=params.coal_rule_basis,
-            coal_min_quantity=params.coal_min_quantity,
             bank_transfer_tiers=[TierSchema(threshold=t.threshold, rate=t.rate) for t in params.bank_transfer_tiers],
             volume_tiers=[TierSchema(threshold=t.threshold, rate=t.rate) for t in params.volume_tiers],
             loyalty=LoyaltySchema.of(params.loyalty),
@@ -127,10 +114,6 @@ class StoreParametersSchema(BaseModel):
 
         return StoreParameters(
             free_shipping_threshold=self.free_shipping_threshold.quantize(Decimal("0.01")),
-            coal_min_kg=self.coal_min_kg,
-            coal_max_ratio=self.coal_max_ratio,
-            coal_rule_basis=self.coal_rule_basis,
-            coal_min_quantity=self.coal_min_quantity,
             bank_transfer_tiers=ladder(self.bank_transfer_tiers),
             volume_tiers=ladder(self.volume_tiers),
             loyalty=self.loyalty.to_parameters(),

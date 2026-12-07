@@ -81,26 +81,14 @@ class ShippingBreakdown(BaseModel):
     # "Karşı ödemeli": paid to the carrier/courier on delivery. Requires the
     # buyer's consent at checkout.
     receiver_pays: bool
-    # coal_weight: the "%50 Kuralı" — a coal-dominant cart (> coal_max_ratio)
-    # below the minimum: coal_min_kg, or coal_min_quantity when coal_rule_basis
-    # is "quantity".
     # freight: nakliye ambarı, which collects its own fee from the receiver.
     # international: freight and customs, quoted after the order.
     # tier_price: a B2B account, whose price list does not include carriage, so
     # the free-shipping threshold does not apply to it at all.
     reason: Literal[
-        "free", "below_threshold", "coal_weight", "freight", "international", "tier_price"
+        "free", "below_threshold", "freight", "international", "tier_price"
     ]
     free_threshold: Decimal
-    coal_total: Decimal
-    coal_ratio: Decimal  # 0..1
-    coal_max_ratio: Decimal
-    coal_weight_kg: Decimal
-    coal_min_kg: Decimal
-    coal_weight_unknown: bool
-    coal_rule_basis: Literal["kg", "quantity"]
-    coal_quantity: int
-    coal_min_quantity: int
 
 
 class VolumeTier(BaseModel):

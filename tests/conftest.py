@@ -197,6 +197,10 @@ async def db_session():
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with factory() as session:
         yield session
+    # A stock write may have started "Gelince Haber Ver" sends on this engine.
+    from app.services import stock_alerts
+
+    await stock_alerts.drain()
     await engine.dispose()
 
 
@@ -304,7 +308,8 @@ async def catalog(
         warehouse_type=WarehouseType.RETAIL_STOCK, quantity=500,
     ))
 
-    # Coal: its "Sepet Kuralı" switch is on, so the coal cargo rules apply.
+    # Coal, with the retired "Sepet Kuralı" column still on (as on production):
+    # since 2026-12-07 no cargo rule reads it.
     heavy_prod = Product(
         base_code=f"HVY-{suffix}", name="Odun Komuru", tags=["HEAVY_CARGO"], is_cart_rule_applied=True
     )

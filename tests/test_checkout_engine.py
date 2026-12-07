@@ -4,7 +4,8 @@ Covers:
 - Volume ("ciro") discount tiers (5% / 8%)
 - Bank transfer discount tiers (5% / 7%), applied after the volume discount
 - Credit card = no transfer discount
-- Cargo: 3,000 TRY free shipping; 20 kg coal minimum only for coal-dominant carts (>50%)
+- Cargo: 3,000 TRY free shipping for every retail cart, coal included (the coal
+  "%50 Kuralı" was retired on 2026-12-07); "Kargo Bedava" products at any total
 - ParaPuan loyalty earning calculation
 - Full calculate-cart HTTP endpoint integration
 """
@@ -31,14 +32,14 @@ from tests.conftest import ADDRESS, CONSENTS, auth_header
 def _item(
     line_total: str, *, coal: bool = False, kg: str | None = None, qty: int = 1, tags: list[str] | None = None
 ) -> ResolvedCartItem:
-    """A real cart line: `line_total` spread over `qty` units of `kg` each."""
+    """A real cart line: `line_total` spread over `qty` units. `coal`/`kg` only
+    describe the line (a coal box of `kg` each, the old "Sepet Kuralı" on): since
+    2026-12-07 no shipping rule reads them, which is what the tests prove."""
     return ResolvedCartItem(
         variant=MagicMock(),
-        product=SimpleNamespace(tags=tags or []),
+        product=SimpleNamespace(tags=tags or [], is_cart_rule_applied=coal),
         unit_price=Decimal(line_total) / qty,
         quantity=qty,
-        is_coal=coal,
-        unit_weight_kg=Decimal(kg) if kg is not None else None,
     )
 
 
@@ -131,7 +132,7 @@ def test_transfer_tier_is_judged_on_the_subtotal():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# CARGO & COAL RULES
+# CARGO RULES
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
@@ -171,39 +172,33 @@ class TestCargo:
         )
         assert (below.reason, below.free) == ("below_threshold", False)
 
-    # Scenario A: hardware/mixed dominant (coal ≤ 50%) → the 20 kg rule doesn't apply.
+    # The coal "%50 Kuralı" (20 kg in a coal-dominant cart) is gone: coal ships
+    # by the threshold like anything else, whatever its weight or share.
 
     def test_steel_set_with_two_boxes_of_coal_ships_free(self):
-        """The reported case: ~₺10,000 set + 2 boxes of coal (~8%) → free, no 20 kg needed."""
         q = self.quote(_item("9990"), _item("880", coal=True, kg="1", qty=2))
         assert (q.cost, q.reason) == (Decimal("0.00"), "free")
 
-    def test_coal_exactly_half_ships_free_regardless_of_weight(self):
-        q = self.quote(_item("2000"), _item("2000", coal=True, kg="1", qty=5))
-        assert q.reason == "free"
-
-    def test_coal_unknown_weight_is_irrelevant_when_not_dominant(self):
-        q = self.quote(_item("3000"), _item("1000", coal=True, kg=None, qty=50))
-        assert q.reason == "free"
-
-    # Scenario B: coal dominant (> 50%) → free only from 20 kg.
-
-    def test_coal_dominant_under_20kg_is_the_receivers_to_pay(self):
+    def test_a_cart_of_1kg_coal_boxes_from_the_threshold_ships_free(self):
+        """3,000 TL+ of 1 kg boxes (former "Sepet Kuralı" products): free, no 20 kg minimum."""
         q = self.quote(_item("1000"), _item("4000", coal=True, kg="1", qty=19))
-        assert (q.cost, q.reason, q.receiver_pays) == (Decimal("0.00"), "coal_weight", True)
-        assert q.coal_ratio == Decimal("0.8000")
+        assert (q.cost, q.reason, q.free) == (Decimal("0.00"), "free", True)
 
-    def test_coal_dominant_from_20kg_ships_free(self):
-        q = self.quote(_item("1000"), _item("4000", coal=True, kg="1", qty=20))
-        assert (q.cost, q.reason) == (Decimal("0.00"), "free")
-
-    def test_coal_only_order_from_20kg_ships_free(self):
-        q = self.quote(_item("4400", coal=True, kg="1", qty=20))
+    def test_a_20kg_coal_case_from_the_threshold_ships_free(self):
+        q = self.quote(_item("4400", coal=True, kg="20", qty=1))
         assert q.reason == "free"
 
-    def test_coal_dominant_unknown_weight_counts_as_zero(self):
+    def test_coal_with_no_recorded_weight_is_no_penalty(self):
         q = self.quote(_item("5000", coal=True, kg=None, qty=50))
-        assert (q.reason, q.coal_weight_kg, q.coal_weight_unknown) == ("coal_weight", Decimal("0.000"), True)
+        assert (q.reason, q.receiver_pays) == ("free", False)
+
+    def test_a_20kg_coal_case_below_the_threshold_is_the_receivers_to_pay(self):
+        q = self.quote(_item("2999.99", coal=True, kg="20", qty=1))
+        assert (q.cost, q.reason, q.receiver_pays) == (Decimal("0.00"), "below_threshold", True)
+
+    def test_the_quote_has_no_coal_fields_left(self):
+        q = self.quote(_item("5000", coal=True))
+        assert not any(name.startswith("coal") for name in vars(q))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -261,76 +256,38 @@ async def test_calculate_cart_bank_transfer_5pct(
     assert "image_url" in data["items"][0]  # the cart shows product photos
 
 
-async def test_calculate_cart_coal_dominant_needs_20kg(
+async def test_calculate_cart_coal_dominant_follows_the_threshold(
     client: AsyncClient,
     admin_user: User,
     db_session,
     catalog: tuple[ProductVariant, ProductVariant],
 ):
-    """1 normal (5k) + coal at 1k/kg: 19 kg (79% coal) pays, 20 kg ships free."""
-    normal_v, coal_v = catalog
-    coal_v.weight_kg = Decimal("1")
-    await db_session.commit()
-
-    async def quote(kg: int):
-        resp = await client.post(
-            "/api/v1/orders/calculate-cart",
-            headers=auth_header(admin_user),
-            json={
-                "payment_method": "CREDIT_CARD",
-                "items": [
-                    {"variant_id": str(normal_v.id), "quantity": 1},
-                    {"variant_id": str(coal_v.id), "quantity": kg},
-                ],
-            },
-        )
-        assert resp.status_code == 200, resp.text
-        return resp.json()
-
-    short = await quote(19)
-    assert (Decimal(short["cargo_cost"]), short["shipping"]["reason"]) == (Decimal("0.00"), "coal_weight")
-    assert short["shipping"]["receiver_pays"] is True
-    assert Decimal(short["shipping"]["coal_ratio"]) > Decimal("0.5")
-    enough = await quote(20)
-    assert (Decimal(enough["cargo_cost"]), enough["shipping"]["reason"]) == (Decimal("0.00"), "free")
-
-
-async def test_coal_rule_follows_the_product_switch_not_the_category(
-    client: AsyncClient,
-    admin_user: User,
-    db_session,
-    catalog: tuple[ProductVariant, ProductVariant],
-):
-    """In the Kömürler category but with "Sepet Kuralı" off, coal is ordinary: free from the threshold."""
+    """1 normal (5k) + 19 coal boxes at 1k each, old "Sepet Kuralı" on, 1 kg
+    each (79% coal, 19 kg): free from the threshold — no 20 kg rule, no
+    coal fields in the answer. The Kömürler category plays no part either."""
     normal_v, coal_v = catalog
     coal = await db_session.get(Product, coal_v.product_id)
     coal.category_id = await db_session.scalar(select(Category.id).where(Category.slug == "nargile-komurleri"))
-    coal.is_cart_rule_applied = False
+    assert coal.is_cart_rule_applied is True
     coal_v.weight_kg = Decimal("1")
     await db_session.commit()
 
-    async def reason():
-        resp = await client.post(
-            "/api/v1/orders/calculate-cart",
-            headers=auth_header(admin_user),
-            json={
-                "payment_method": "CREDIT_CARD",
-                "items": [
-                    {"variant_id": str(normal_v.id), "quantity": 1},
-                    {"variant_id": str(coal_v.id), "quantity": 19},
-                ],
-            },
-        )
-        assert resp.status_code == 200, resp.text
-        return resp.json()["shipping"]
-
-    off = await reason()
-    assert (off["reason"], Decimal(off["coal_total"])) == ("free", Decimal("0.00"))
-
-    coal.is_cart_rule_applied = True
-    await db_session.commit()
-    on = await reason()
-    assert (on["reason"], on["receiver_pays"]) == ("coal_weight", True)
+    resp = await client.post(
+        "/api/v1/orders/calculate-cart",
+        headers=auth_header(admin_user),
+        json={
+            "payment_method": "CREDIT_CARD",
+            "items": [
+                {"variant_id": str(normal_v.id), "quantity": 1},
+                {"variant_id": str(coal_v.id), "quantity": 19},
+            ],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert (Decimal(data["cargo_cost"]), data["shipping"]["reason"]) == (Decimal("0.00"), "free")
+    assert data["shipping"]["receiver_pays"] is False
+    assert not any(k.startswith("coal") for k in data["shipping"])
 
 
 async def test_calculate_cart_hardware_dominant_ignores_coal_weight(
@@ -403,7 +360,7 @@ async def test_checkout_records_all_discounts(
 
 
 def _flagged(line_total: str, *, qty: int = 1, minimum: int | None = None, offer: bool = False,
-             normal: bool = True, opp: bool = False, coal: bool = False, kg: str | None = None) -> ResolvedCartItem:
+             normal: bool = True, opp: bool = False) -> ResolvedCartItem:
     return ResolvedCartItem(
         variant=MagicMock(),
         product=SimpleNamespace(
@@ -411,7 +368,6 @@ def _flagged(line_total: str, *, qty: int = 1, minimum: int | None = None, offer
             opp_is_free_shipping=opp, opp_free_shipping_min_quantity=minimum,
         ),
         unit_price=Decimal(line_total) / qty, quantity=qty, offer_applied=offer,
-        is_coal=coal, unit_weight_kg=Decimal(kg) if kg else None,
     )
 
 
@@ -426,6 +382,10 @@ class TestFreeShippingSwitch:
 
     def test_even_a_coal_dominant_cart_ships_free(self):
         assert self.quote(_flagged("100"), _item("900", coal=True, kg="1", qty=3)).reason == "free"
+
+    def test_a_kargo_bedava_product_ships_free_at_any_total(self):
+        for total in ("1", "150", "2999.99"):
+            assert self.quote(_flagged(total)).reason == "free"
 
     def test_the_minimum_quantity_must_be_met(self):
         assert self.quote(_flagged("500", qty=2, minimum=3)).reason == "below_threshold"
