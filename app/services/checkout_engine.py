@@ -68,6 +68,7 @@ from app.models.order import (
     TransportMode,
 )
 from app.models.user import AccountType, SegmentType, User
+from app.services import stock_alerts
 from app.services.delivery import delivers_in_istanbul
 from app.services.perks import LOYALTY_OFF_FOR_B2B, loyalty_perks, retail_perks
 from app.services.shop_settings import ISTANBUL_FREE_MIN_DEFAULT, istanbul_free_minimum
@@ -910,3 +911,5 @@ class CheckoutEngine:
                 )
             rows[0].quantity -= item.quantity
             item.stock_warehouse = CENTRAL_STOCK
+            # The last one sold: the storefront's cached pages stop offering it at once.
+            stock_alerts.note_stock_change(self._db, item.variant.id, available, available - item.quantity)

@@ -263,6 +263,7 @@ async def _take_stock_again(db: AsyncSession, order: Order) -> None:
             continue
         rows[0].quantity -= item.quantity
         item.stock_warehouse = CENTRAL_STOCK
+        stock_alerts.note_stock_change(db, item.variant_id, available, available - item.quantity)
     if short:
         raise StockShortage("; ".join(short))
 

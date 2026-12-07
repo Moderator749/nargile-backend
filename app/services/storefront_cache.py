@@ -92,3 +92,11 @@ async def refresh() -> None:
             logger.warning("Storefront revalidation refused (%d)", response.status_code)
     except httpx.HTTPError:
         logger.warning("Storefront revalidation failed", exc_info=True)
+
+
+async def refresh_now() -> None:
+    """Drop the storefront's cache now, not after the quiet time: for a change
+    a customer is about to look at (a colour back in stock, its notice on the
+    way). Nothing when the refresh is not configured."""
+    if enabled():
+        await refresh()

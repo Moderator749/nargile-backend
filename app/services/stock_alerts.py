@@ -32,6 +32,7 @@ import logging
 import re
 import uuid
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -41,18 +42,23 @@ from app.core.config import settings
 from app.models.catalog import Inventory, Product, ProductVariant, WarehouseType
 from app.models.stock_alert import StockAlert
 from app.schemas.i18n import TRANSLATED_LOCALES, is_live
+from app.services import storefront_cache
 from app.services.notify import dispatch
 from app.services.notify.phone import normalize_tr_mobile
 
 logger = logging.getLogger("notify")
 
 PURPOSE = "stock_alert"
+_TR = ZoneInfo("Europe/Istanbul")
 LOCALES = ("tr", *TRANSLATED_LOCALES)
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
 #: The central pool, as checkout_engine.CENTRAL_STOCK (not imported: it imports this module's users).
 CENTRAL_STOCK = WarehouseType.RETAIL_STOCK
 _INFO_KEY = "stock_alert_restocked"
 _BIND_KEY = "stock_alert_bind"
+# A colour that crossed zero either way in this session (sold out, or back):
+# the storefront's cached pages show the wrong button until they are dropped.
+_CROSSED_KEY = "stock_alert_crossed"
 
 #: Sends started by `_after_commit`, kept so they are not garbage-collected
 #: mid-flight and so tests (and shutdown) can wait for them (`drain`).
@@ -139,18 +145,27 @@ async def subscribe(
 
 
 def note_stock_change(db: AsyncSession, variant_id: uuid.UUID, before: int | None, after: int | None) -> None:
-    """Called where the central stock of a colour is written: a rise from
-    nothing (≤ 0, or no row) to something is sent for once the session commits."""
-    if (before or 0) <= 0 < (after or 0):
+    """Called where the central stock of a colour is written. A rise from
+    nothing (≤ 0, or no row) to something is sent for once the session
+    commits; a crossing of zero either way (back in stock, or sold out) drops
+    the storefront's cached pages at once, so the product page, its shelves
+    and the "Haber Ver" link in the notice show the new state right away
+    rather than after the panel's minute-long refresh delay."""
+    was, now = (before or 0) > 0, (after or 0) > 0
+    if was == now:
+        return
+    db.info.setdefault(_CROSSED_KEY, set()).add(variant_id)
+    db.info.setdefault(_BIND_KEY, db.bind)
+    if now:
         db.info.setdefault(_INFO_KEY, set()).add(variant_id)
-        db.info.setdefault(_BIND_KEY, db.bind)
 
 
 @event.listens_for(Session, "after_commit")
 def _after_commit(session: Session) -> None:
-    restocked = session.info.pop(_INFO_KEY, None)
+    restocked = session.info.pop(_INFO_KEY, None) or set()
+    crossed = session.info.pop(_CROSSED_KEY, None)
     bind = session.info.pop(_BIND_KEY, None)
-    if not restocked or bind is None or not settings.BACKGROUND_JOBS:
+    if not crossed or bind is None or not settings.BACKGROUND_JOBS:
         return
     try:
         loop = asyncio.get_running_loop()
@@ -165,10 +180,19 @@ def _after_commit(session: Session) -> None:
 @event.listens_for(Session, "after_rollback")
 def _after_rollback(session: Session) -> None:
     session.info.pop(_INFO_KEY, None)
+    session.info.pop(_CROSSED_KEY, None)
     session.info.pop(_BIND_KEY, None)
 
 
 async def _notify_quietly(factory: async_sessionmaker, variant_ids: set[uuid.UUID]) -> None:
+    """Drop the storefront's cache first (awaited), then send: whoever taps the
+    notice's link gets the page as it now is, with the buy button."""
+    try:
+        await storefront_cache.refresh_now()
+    except Exception:  # noqa: BLE001 — a stale page for a minute is no reason to stop
+        logger.exception("storefront refresh after a stock change failed")
+    if not variant_ids:
+        return
     try:
         await notify_back_in_stock(factory, variant_ids)
     except Exception:  # noqa: BLE001 — a notice must never fail anything else
@@ -194,15 +218,27 @@ def _localized(product: Product, lang: str) -> tuple[str, str]:
     return product.name, f"{base}/{product.slug}"
 
 
-def message(name: str, url: str, lang: str) -> tuple[str, str]:
-    """(subject, text) of the notice: the product and its address, nothing else."""
+def message(name: str, url: str, lang: str, at: datetime | None = None) -> tuple[str, str]:
+    """(subject, text) of the notice: the product, when, and its address.
+
+    The time is there for the customer and for Netgsm: it drops a text that is
+    word for word one it delivered to the same number shortly before (report
+    status 13, "mükerrer"), which is what a second sign-up for the same product
+    used to get (MR.02-02, 2026-12-07)."""
+    stamp = (at or datetime.now(timezone.utc)).astimezone(_TR).strftime("%d.%m.%Y %H:%M")
     if lang == "en":
-        return f"Back in stock: {name}", f"Nargile Malzemesi: {name}, which you asked us about, is back in stock: {url}"
+        return (
+            f"Back in stock: {name}",
+            f"Nargile Malzemesi: {name}, which you asked us about, is back in stock as of {stamp}: {url}",
+        )
     if lang == "ar":
-        return f"متوفر مجددًا: {name}", f"Nargile Malzemesi: المنتج {name} الذي طلبت إشعارًا عنه متوفر مجددًا: {url}"
+        return (
+            f"متوفر مجددًا: {name}",
+            f"Nargile Malzemesi: المنتج {name} الذي طلبت إشعارًا عنه متوفر مجددًا ({stamp}): {url}",
+        )
     return (
         f"Yeniden stokta: {name}",
-        f"Nargile Malzemesi: Haber vermemizi istediğiniz {name} yeniden stokta: {url}",
+        f"Nargile Malzemesi: Haber vermemizi istediğiniz {name} {stamp} itibarıyla yeniden stokta: {url}",
     )
 
 
@@ -234,7 +270,7 @@ async def notify_back_in_stock(factory: async_sessionmaker, variant_ids: set[uui
         now = datetime.now(timezone.utc)
         for alert, product, _colour in rows:
             name, url = _localized(product, alert.locale)
-            subject, text = message(name, url, alert.locale)
+            subject, text = message(name, url, alert.locale, now)
             meta = {"stock_alert_id": alert.id, "variant_id": str(alert.variant_id)}
             try:
                 if alert.email:
