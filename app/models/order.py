@@ -313,6 +313,9 @@ class Order(Base):
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )
+    # The one review request e-mail (app.services.review_requests), 24 h after
+    # delivery; set before it is sent, so it is never sent twice.
+    review_request_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     items: Mapped[list["OrderItem"]] = relationship(back_populates="order")
 

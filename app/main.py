@@ -14,7 +14,7 @@ from app.core.media_files import MediaFiles
 from app.core.media_rewrite import LocalMediaRewriteMiddleware
 from app.core.trailing_slash import StripTrailingSlashMiddleware
 from app.services import auto_translate, campaigns, exchange_rates, indexnow, storefront_cache
-from app.services import transfer_reminders
+from app.services import review_requests, transfer_reminders
 from app.services import stock_alerts
 from app.services.order_tasks import cancel_expired_pending_orders
 from app.services.shipping.sync import sync_shipments
@@ -59,6 +59,14 @@ async def _run_transfer_reminders() -> None:
         await transfer_reminders.send_due(async_session)
     except Exception:
         logger.exception("Transfer reminder job failed")
+
+
+async def _run_review_requests() -> None:
+    """Scheduled job: the one review request e-mail, 24 h after delivery."""
+    try:
+        await review_requests.send_due(async_session)
+    except Exception:
+        logger.exception("Review request job failed")
 
 
 async def _run_shipment_sync() -> None:
@@ -121,6 +129,7 @@ def build_scheduler() -> AsyncIOScheduler:
     scheduler.add_job(_run_shipment_sync, "interval", hours=1, id="shipment_sync")
     scheduler.add_job(_run_campaign_resume, "interval", minutes=5, id="campaign_resume")
     scheduler.add_job(_run_transfer_reminders, "interval", minutes=10, id="transfer_reminders")
+    scheduler.add_job(_run_review_requests, "interval", minutes=30, id="review_requests")
     scheduler.add_job(_run_stock_alerts, "interval", minutes=15, id="stock_alerts")
     scheduler.add_job(_run_rates_check, "interval", minutes=15, id="rates_check")
     if auto_translate.enabled():
