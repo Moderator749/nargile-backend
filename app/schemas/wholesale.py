@@ -55,8 +55,9 @@ class WholesaleApplicationCreate(BaseModel):
     city: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=60)]
     district: Optional60 | None = None
     business_type: Literal["CAFE", "RETAIL", "WHOLESALE", "ECOMMERCE", "OTHER"]
-    product_groups: list[str] = Field(min_length=1, max_length=len(PRODUCT_GROUPS))
-    monthly_volume: Literal["lt10k", "10k-50k", "50k-150k", "gt150k"]
+    #: No longer asked by the page (2026-12-08); still taken, so an old tab's send works.
+    product_groups: list[str] = Field(default_factory=list, max_length=len(PRODUCT_GROUPS))
+    monthly_volume: Literal["lt10k", "10k-50k", "50k-150k", "gt150k"] | None = None
     tax_number: str | None = Field(default=None, max_length=20)
     tax_office: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] | None = None
     note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] | None = None
@@ -84,6 +85,16 @@ class WholesaleApplicationCreate(BaseModel):
         if not _EMAIL.match(v):
             raise ValueError("Geçerli bir e-posta adresi yazın.")
         return v
+
+    @field_validator("product_groups", mode="before")
+    @classmethod
+    def _no_groups(cls, v):
+        return [] if v is None else v
+
+    @field_validator("monthly_volume", mode="before")
+    @classmethod
+    def _no_volume(cls, v):
+        return v or None
 
     @field_validator("product_groups")
     @classmethod
@@ -129,7 +140,7 @@ class WholesaleApplicationRead(BaseModel):
     district: str | None
     business_type: str
     product_groups: list[str]
-    monthly_volume: str
+    monthly_volume: str | None
     tax_number: str | None
     tax_office: str | None
     note: str | None

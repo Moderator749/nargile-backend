@@ -115,9 +115,11 @@ def mail_text(application: WholesaleApplication) -> tuple[str, str]:
         f"E-posta: {application.email}",
         f"İl / İlçe: {application.city}" + (f" / {application.district}" if application.district else ""),
         f"İşletme türü: {BUSINESS_LABELS.get(application.business_type, application.business_type)}",
-        f"Tahmini aylık hacim: {VOLUME_LABELS.get(application.monthly_volume, application.monthly_volume)}",
-        f"Ürün grupları: {', '.join(application.product_groups or [])}",
     ]
+    if application.monthly_volume:
+        lines.append(f"Tahmini aylık hacim: {VOLUME_LABELS.get(application.monthly_volume, application.monthly_volume)}")
+    if application.product_groups:
+        lines.append(f"Ürün grupları: {', '.join(application.product_groups)}")
     if application.utm_source:
         lines.append(f"Kaynak: {application.utm_source} / {application.utm_medium or '-'} / {application.utm_campaign or '-'}")
     lines += ["", f"Başvuruyu panelde açın: {admin_link(application)}"]

@@ -106,17 +106,40 @@ async def test_recipients_default_to_the_active_admins(db_session: AsyncSession,
         {"phone": "12345"},
         {"email": "not-an-address"},
         {"business_type": "CASINO"},
-        {"product_groups": []},
         {"product_groups": ["uzay-gemisi"]},
         {"monthly_volume": "a-lot"},
         {"tax_number": "123"},
         {"company_name": "x"},
         {"city": ""},
+        {"contact_name": ""},
+        {"business_type": None},
     ],
 )
 async def test_bad_forms_are_refused(client: AsyncClient, db_session: AsyncSession, tag: str, cleanup, over: dict):
     assert (await client.post(URL, json=_form(tag, **over))).status_code == 422
     assert await _rows(db_session, tag) == []
+
+
+async def test_six_fields_and_consent_are_enough(
+    client: AsyncClient, db_session: AsyncSession, admin_user: User, tag: str, cleanup
+):
+    """The page asks six fields (2026-12-08): no product groups, the rest optional."""
+    admin = auth_header(admin_user)
+    six = {k: _form(tag)[k] for k in ("company_name", "contact_name", "phone", "email", "city", "business_type", "consent")}
+    answer = await client.post(URL, json=six)
+    assert answer.status_code == 201, answer.text
+    [row] = await _rows(db_session, tag)
+    assert row.product_groups == [] and row.monthly_volume is None
+    assert (row.district, row.tax_number, row.tax_office, row.note) == (None, None, None, None)
+    subject, text = wholesale.mail_text(row)
+    assert "Tahmini aylık hacim" not in text and "Ürün grupları" not in text
+    row_id = row.id
+
+    # An empty choice from the optional panel is the same as none.
+    blank = {**six, "company_name": f"Bos {tag}", "monthly_volume": "", "product_groups": None, "tax_number": ""}
+    assert (await client.post(URL, json=blank)).status_code == 201
+    one = (await client.get(f"{ADMIN_URL}/{row_id}", headers=admin)).json()
+    assert (one["monthly_volume"], one["product_groups"], one["district"]) == (None, [], None)
 
 
 async def test_the_honeypot_answers_like_a_success_and_keeps_nothing(

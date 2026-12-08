@@ -11,7 +11,7 @@ links) and the KVKK notice's acknowledgement with its moment.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Index, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -39,9 +39,10 @@ class WholesaleApplication(Base):
     # CAFE | RETAIL | WHOLESALE | ECOMMERCE | OTHER (app.schemas.wholesale).
     business_type: Mapped[str] = mapped_column(String(20), nullable=False)
     # Product group keys the business is interested in (app.schemas.wholesale.PRODUCT_GROUPS).
-    product_groups: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
-    # An estimated monthly volume band (app.schemas.wholesale.VOLUME_BANDS).
-    monthly_volume: Mapped[str] = mapped_column(String(20), nullable=False)
+    # The page stopped asking on 2026-12-08: [] for later applications.
+    product_groups: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    # An estimated monthly volume band (app.schemas.wholesale.VOLUME_BANDS); optional since 2026-12-08.
+    monthly_volume: Mapped[str | None] = mapped_column(String(20))
     tax_number: Mapped[str | None] = mapped_column(String(11))
     tax_office: Mapped[str | None] = mapped_column(String(80))
     note: Mapped[str | None] = mapped_column(Text)
