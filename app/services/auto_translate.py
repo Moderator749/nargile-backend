@@ -73,6 +73,10 @@ REMIND_EVERY = timedelta(hours=24)
 #: Who the team channel names as the sender.
 SYSTEM_SENDER = "Sistem"
 
+#: A language's fields written by hand (closing passage, SEO overrides), which
+#: a machine translation of the name and description never replaces.
+KEPT_FIELDS = ("seo_title", "seo_text", "meta_title", "meta_description", "h1", "summary")
+
 #: The pause as last read or written (None = running); loaded once per process.
 _breaker: dict | None = None
 _breaker_loaded = False
@@ -303,7 +307,7 @@ async def translate(kind: str, row_id: Any, factory: async_sessionmaker | None =
             for lang in list(written):
                 if lang in needed(current, mark):
                     # A closing passage written for the language stays with it.
-                    kept = {k: v for k, v in (current.get(lang) or {}).items() if k in ("seo_title", "seo_text")}
+                    kept = {k: v for k, v in (current.get(lang) or {}).items() if k in KEPT_FIELDS}
                     current[lang] = {**kept, **written[lang], "source": mark}
                 else:
                     written.pop(lang)

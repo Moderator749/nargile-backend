@@ -29,6 +29,12 @@ class CategoryRead(BaseModel):
     # The passage closing its page (heading, HTML); null = the shop's own. Turkish only.
     seo_title: str | None = None
     seo_text: str | None = None
+    # SEO overrides from the panel: <title>, meta description, the page's H1
+    # and the one-or-two-sentence summary above the grid; null = the shop's own.
+    meta_title: str | None = None
+    meta_description: str | None = None
+    h1: str | None = None
+    summary: str | None = None
     # The languages it is translated into, Turkish first (?lang= answers in one
     # of them; app.services.localize).
     locales: list[str] = ["tr"]

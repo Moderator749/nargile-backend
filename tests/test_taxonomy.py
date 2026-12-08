@@ -381,3 +381,53 @@ async def test_category_closing_passage(client: AsyncClient, admin_user: User, t
     assert (cleared.json()["seo_title"], cleared.json()["seo_text"]) == (None, None)
     assert (await _create_category(client, admin_user, name=f"Uzun {tag}", seo_title="x" * 161)).status_code == 422
 
+
+
+async def test_category_seo_overrides(client: AsyncClient, admin_user: User, tag: str, cleanup):
+    """The panel's SEO fields: stored trimmed, on the public read, kept when a
+    save leaves them out, cleared by blank, refused past their limits; another
+    language gets its own or none."""
+    h = auth_header(admin_user)
+    created = await _create_category(
+        client, admin_user, name=f"Seo {tag}", slug=f"seo-{tag}",
+        meta_title=" Nargile Lüleleri: Modeller ve Fiyatlar ", meta_description="Kil, silikon ve phunnel lüleler.",
+        h1="Nargile Lüleleri", summary="Kil, silikon ve phunnel lüle modelleri tek listede.",
+    )
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert body["meta_title"] == "Nargile Lüleleri: Modeller ve Fiyatlar"
+    public = (await client.get(f"/api/v1/categories/by-slug/seo-{tag}")).json()
+    for field in ("meta_title", "meta_description", "h1", "summary"):
+        assert public[field] == body[field]
+    english = (await client.get(f"/api/v1/categories/by-slug/seo-{tag}?lang=en")).json()
+    assert english["meta_title"] is None and english["summary"] is None  # never the Turkish on /en
+
+    base = {"name": f"Seo {tag}", "slug": f"seo-{tag}", "parent_id": None, "sort_order": 0, "is_active": True, "image_url": None}
+    kept = (await client.put(f"/api/v1/admin/categories/{body['id']}", headers=h, json=base)).json()
+    assert kept["h1"] == "Nargile Lüleleri" and kept["summary"] == body["summary"]
+    cleared = (await client.put(f"/api/v1/admin/categories/{body['id']}", headers=h, json={**base, "meta_title": " ", "summary": ""})).json()
+    assert (cleared["meta_title"], cleared["summary"], cleared["h1"]) == (None, None, "Nargile Lüleleri")
+    assert (await _create_category(client, admin_user, name=f"Uzun {tag}", meta_title="x" * 71)).status_code == 422
+    assert (await _create_category(client, admin_user, name=f"Uzun2 {tag}", meta_description="x" * 161)).status_code == 422
+
+
+async def test_brand_seo_fields_and_closing_passage(client: AsyncClient, admin_user: User, tag: str, cleanup):
+    h = auth_header(admin_user)
+    created = await client.post(
+        "/api/v1/admin/brands", headers=h,
+        json={"name": f"Marka {tag}", "meta_title": "Marka Nargile Takımları", "meta_description": "Kısa açıklama.",
+              "seo_title": "Marka Hakkında", "seo_text": "<p>Bir.</p><script>x</script>"},
+    )
+    assert created.status_code == 201, created.text
+    brand = created.json()
+    assert brand["seo_title"] == "Marka Hakkında" and "<script>" not in brand["seo_text"]
+    listed = next(b for b in (await client.get("/api/v1/brands/")).json() if b["id"] == brand["id"])
+    assert listed["meta_title"] == "Marka Nargile Takımları"
+    assert "seo_text" not in listed  # the menu's list stays small
+    seo = (await client.get(f"/api/v1/brands/{brand['slug']}/seo")).json()
+    assert seo == {"seo_title": "Marka Hakkında", "seo_text": brand["seo_text"]}
+
+    kept = (await client.put(f"/api/v1/admin/brands/{brand['id']}", headers=h, json={"name": brand["name"]})).json()
+    assert kept["seo_text"] == brand["seo_text"] and kept["meta_title"] == "Marka Nargile Takımları"
+    await client.put(f"/api/v1/admin/brands/{brand['id']}", headers=h, json={"name": brand["name"], "is_active": False})
+    assert (await client.get(f"/api/v1/brands/{brand['slug']}/seo")).status_code == 404

@@ -47,6 +47,13 @@ class CategoryWrite(BaseModel):
     # Blank = the shop's; left out = the stored ones stay.
     seo_title: str | None = Field(default=None, max_length=160)
     seo_text: str | None = Field(default=None, max_length=RICH_TEXT_MAX)
+    # SEO overrides (plain text): the <title>, the meta description, the H1
+    # and the short summary above the grid. Blank = the shop's own; left out =
+    # the stored ones stay.
+    meta_title: str | None = Field(default=None, max_length=70)
+    meta_description: str | None = Field(default=None, max_length=160)
+    h1: str | None = Field(default=None, max_length=120)
+    summary: str | None = Field(default=None, max_length=300)
     # The name and introduction in English and Arabic. Left out = the stored
     # ones stay.
     translations: CategoryTranslations | None = None
@@ -56,7 +63,7 @@ class CategoryWrite(BaseModel):
     def _clean_description(cls, v: str | None) -> str | None:
         return to_rich_html(v)
 
-    @field_validator("seo_title")
+    @field_validator("seo_title", "meta_title", "meta_description", "h1", "summary")
     @classmethod
     def _blank_title(cls, v: str | None) -> str | None:
         return (v or "").strip() or None
@@ -97,6 +104,10 @@ class AdminCategoryRead(BaseModel):
     description: str | None = None
     seo_title: str | None = None
     seo_text: str | None = None
+    meta_title: str | None = None
+    meta_description: str | None = None
+    h1: str | None = None
+    summary: str | None = None
     translations: CategoryTranslations | None = None
     # Products listed directly under this category (not its subcategories),
     # whether it is their primary category or one more.
@@ -195,8 +206,16 @@ class BrandWrite(BaseModel):
     slug: str | None = Field(default=None, max_length=100)
     # Catalog search the brand links to; blank = the name.
     search_term: str | None = Field(default=None, max_length=100)
-    # For the brand's page (/marka/<slug>), above its products; blank = none.
+    # For the brand's page (/<slug>), above its products; blank = none.
     description: str | None = Field(default=None, max_length=1000)
+    # SEO overrides (<title>, meta description) and the passage closing the
+    # page under its products (heading + HTML from the panel's editor, cleaned
+    # here). Blank = none (the shop's generated title/description); left out =
+    # the stored ones stay.
+    meta_title: str | None = Field(default=None, max_length=70)
+    meta_description: str | None = Field(default=None, max_length=160)
+    seo_title: str | None = Field(default=None, max_length=160)
+    seo_text: str | None = Field(default=None, max_length=RICH_TEXT_MAX)
     # Only to take the logo off: null or "" clears it (the edit form's "Logoyu
     # kaldır", saved with the rest). Left out, or any other value, keeps it; a
     # logo is put on through POST /admin/brands/{id}/logo.
@@ -208,10 +227,15 @@ class BrandWrite(BaseModel):
     def clears_logo(self) -> bool:
         return "logo_url" in self.model_fields_set and not (self.logo_url or "").strip()
 
-    @field_validator("description")
+    @field_validator("description", "meta_title", "meta_description", "seo_title")
     @classmethod
     def _blank_description(cls, v: str | None) -> str | None:
         return (v or "").strip() or None
+
+    @field_validator("seo_text")
+    @classmethod
+    def _clean_seo_text(cls, v: str | None) -> str | None:
+        return to_rich_html(v)
 
     @field_validator("slug")
     @classmethod
@@ -234,12 +258,27 @@ class BrandRead(BaseModel):
     search_term: str
     logo_url: str | None
     description: str | None = None
+    meta_title: str | None = None
+    meta_description: str | None = None
     is_active: bool
     sort_order: int
     # How many products of it the viewer can buy on the storefront (its page's
     # list, by the brand relation); None where not counted (the admin's views).
     # The homepage marquee leaves out a brand at 0, whose page would be empty.
     product_count: int | None = None
+
+
+class BrandSeoRead(BaseModel):
+    """The brand page's closing passage (GET /brands/{slug}/seo): kept out of
+    the brand list, which every page's menu reads."""
+
+    seo_title: str | None = None
+    seo_text: str | None = None
+
+
+class AdminBrandRead(BrandRead):
+    seo_title: str | None = None
+    seo_text: str | None = None
 
 
 class BrandOrderWrite(BaseModel):

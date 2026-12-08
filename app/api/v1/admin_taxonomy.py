@@ -14,6 +14,7 @@ from app.models.catalog import Category, CategoryProductOrder, Product, ProductC
 from app.models.user import User
 from app.schemas import i18n
 from app.schemas.taxonomy import (
+    AdminBrandRead,
     AdminCategoryRead,
     BrandOrderWrite,
     CategoryBulkResult,
@@ -39,6 +40,9 @@ router = APIRouter(prefix="/admin", tags=["admin-taxonomy"])
 
 # ── Categories ───────────────────────────────────────────────────────────────
 
+#: The SEO overrides, kept like the closing passage when a save leaves them out.
+CATEGORY_SEO_FIELDS = ("meta_title", "meta_description", "h1", "summary")
+
 
 async def _category_rows(db: AsyncSession, ids: list[int] | None = None) -> list[AdminCategoryRead]:
     listed = memberships().subquery()
@@ -60,7 +64,9 @@ async def _category_rows(db: AsyncSession, ids: list[int] | None = None) -> list
         AdminCategoryRead(
             id=c.id, name=c.name, slug=c.slug, parent_id=c.parent_id, sort_order=c.sort_order,
             is_active=c.is_active, image_url=c.image_url, banner_url=c.banner_url, description=c.description,
-            seo_title=c.seo_title, seo_text=c.seo_text, translations=c.translations, product_count=n
+            seo_title=c.seo_title, seo_text=c.seo_text, meta_title=c.meta_title,
+            meta_description=c.meta_description, h1=c.h1, summary=c.summary,
+            translations=c.translations, product_count=n
         )
         for c, n in (await db.execute(stmt)).all()
     ]
@@ -105,7 +111,7 @@ async def _apply_category(db: AsyncSession, category: Category, payload: Categor
     # Only when sent: a caller that predates the field must not wipe it.
     if "description" in payload.model_fields_set:
         category.description = payload.description
-    for field in ("banner_url", "seo_title", "seo_text"):
+    for field in ("banner_url", "seo_title", "seo_text", *CATEGORY_SEO_FIELDS):
         if field in payload.model_fields_set:
             setattr(category, field, getattr(payload, field))
     if "translations" in payload.model_fields_set:
@@ -114,7 +120,7 @@ async def _apply_category(db: AsyncSession, category: Category, payload: Categor
         # A language's closing passage the save did not send (the panel's form
         # edits only the name and the introduction) stays as stored.
         for locale, sent in (payload.translations or {}).items():
-            for field in ("seo_title", "seo_text"):
+            for field in ("seo_title", "seo_text", *CATEGORY_SEO_FIELDS):
                 old = (kept.get(locale) or {}).get(field)
                 if field not in sent.model_fields_set and old:
                     new[locale][field] = old
@@ -268,6 +274,12 @@ async def _brand(db: AsyncSession, brand_id: int) -> Brand:
     return brand
 
 
+def admin_brand_read(brand: Brand, request: Request) -> AdminBrandRead:
+    return AdminBrandRead(
+        **brand_read(brand, request).model_dump(), seo_title=brand.seo_title, seo_text=brand.seo_text
+    )
+
+
 async def _apply_brand(db: AsyncSession, brand: Brand, payload: BrandWrite) -> None:
     slug = payload.slug or slugify(payload.name)
     if not slug:
@@ -284,19 +296,23 @@ async def _apply_brand(db: AsyncSession, brand: Brand, payload: BrandWrite) -> N
     brand.slug = slug
     brand.search_term = (payload.search_term or "").strip() or payload.name
     brand.description = payload.description
+    # Only when sent: a caller that predates the fields must not wipe them.
+    for field in ("meta_title", "meta_description", "seo_title", "seo_text"):
+        if field in payload.model_fields_set:
+            setattr(brand, field, getattr(payload, field))
     brand.is_active = payload.is_active
     brand.sort_order = payload.sort_order
 
 
-@router.get("/brands", response_model=list[BrandRead])
+@router.get("/brands", response_model=list[AdminBrandRead])
 async def list_brands_admin(
     request: Request, _admin: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)
 ):
     result = await db.execute(select(Brand).order_by(Brand.sort_order, Brand.name))
-    return [brand_read(b, request) for b in result.scalars()]
+    return [admin_brand_read(b, request) for b in result.scalars()]
 
 
-@router.post("/brands", response_model=BrandRead, status_code=status.HTTP_201_CREATED)
+@router.post("/brands", response_model=AdminBrandRead, status_code=status.HTTP_201_CREATED)
 async def create_brand(
     payload: BrandWrite,
     request: Request,
@@ -310,10 +326,10 @@ async def create_brand(
     db.add(brand)
     await db.commit()
     background.add_task(indexnow.queue_brands, sessions, [brand.id])
-    return brand_read(brand, request)
+    return admin_brand_read(brand, request)
 
 
-@router.put("/brands/order", response_model=list[BrandRead])
+@router.put("/brands/order", response_model=list[AdminBrandRead])
 async def reorder_brands(
     payload: BrandOrderWrite,
     request: Request,
@@ -331,10 +347,10 @@ async def reorder_brands(
         brands[brand_id].sort_order = place * 10
     await db.commit()
     result = await db.execute(select(Brand).order_by(Brand.sort_order, Brand.name))
-    return [brand_read(b, request) for b in result.scalars()]
+    return [admin_brand_read(b, request) for b in result.scalars()]
 
 
-@router.put("/brands/{brand_id}", response_model=BrandRead)
+@router.put("/brands/{brand_id}", response_model=AdminBrandRead)
 async def update_brand(
     brand_id: int,
     payload: BrandWrite,
@@ -352,7 +368,7 @@ async def update_brand(
     await db.commit()
     delete_media(dropped)
     background.add_task(indexnow.queue_brands, sessions, [brand_id])
-    return brand_read(brand, request)
+    return admin_brand_read(brand, request)
 
 
 @router.delete("/brands/{brand_id}", status_code=status.HTTP_204_NO_CONTENT)

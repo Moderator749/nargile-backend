@@ -1,6 +1,6 @@
 """Public brand list (menu "Markalar" and the homepage marquee)."""
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,7 +8,7 @@ from app.api.deps import get_optional_user
 from app.core.database import get_db
 from app.models.brand import Brand
 from app.models.catalog import Product
-from app.schemas.taxonomy import BrandRead
+from app.schemas.taxonomy import BrandRead, BrandSeoRead
 from app.models.user import User
 from app.services.media import media_url
 from app.services.tier_access import restrictions_for, visible
@@ -24,6 +24,8 @@ def brand_read(brand: Brand, request: Request) -> BrandRead:
         search_term=brand.search_term,
         logo_url=media_url(request, brand.logo_path) if brand.logo_path else None,
         description=brand.description,
+        meta_title=brand.meta_title,
+        meta_description=brand.meta_description,
         is_active=brand.is_active,
         sort_order=brand.sort_order,
     )
@@ -54,3 +56,12 @@ async def list_brands(
         ).all()
     )
     return [brand_read(b, request).model_copy(update={"product_count": counts.get(b.id, 0)}) for b in brands]
+
+
+@router.get("/{slug}/seo", response_model=BrandSeoRead)
+async def brand_seo(slug: str, user: User | None = Depends(get_optional_user), db: AsyncSession = Depends(get_db)):
+    """The closing passage under a brand page's products; 404 for a brand the viewer may not see."""
+    brand = await db.scalar(select(Brand).where(Brand.slug == slug, Brand.is_active.is_(True)))
+    if brand is None or brand.id in (await restrictions_for(db, user)).brand_ids:
+        raise HTTPException(status_code=404, detail="Brand not found")
+    return BrandSeoRead(seo_title=brand.seo_title, seo_text=brand.seo_text)

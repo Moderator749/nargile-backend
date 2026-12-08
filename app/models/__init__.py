@@ -37,3 +37,4 @@ from app.models.service_account import ServiceAccount  # noqa: F401
 from app.models.access import CustomerAccessRule, TierAccessRule  # noqa: F401
 from app.models.analytics import PageViewCount  # noqa: F401
 from app.models.stock_alert import StockAlert  # noqa: F401
+from app.models.wholesale import WholesaleApplication  # noqa: F401

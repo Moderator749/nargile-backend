@@ -63,6 +63,9 @@ class Settings(BaseSettings):
     # does not follow one with its POST.
     UNSUBSCRIBE_BASE_URL: str = "https://www.nargilemalzemesi.com"
     SHOP_SUPPORT_PHONE: str = "0850 000 00 00"
+    # Who hears of a new /toptan-satis application by e-mail: a comma-separated
+    # list; blank = every active admin (SUPER_ADMIN / ADMIN) with an address.
+    WHOLESALE_NOTIFY_EMAILS: str = ""
     # The category every "Fırsat Ürünü" is listed under while its flag is on
     # (kept in step by the product sheet's save). No such category: no sync.
     DEALS_CATEGORY_SLUG: str = "kampanyalar"

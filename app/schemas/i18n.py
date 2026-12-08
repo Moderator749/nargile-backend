@@ -61,13 +61,18 @@ class CategoryTranslation(_Translation):
     #: ones stay (app.api.v1.admin_taxonomy).
     seo_title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)] | None = None
     seo_text: str | None = Field(default=None, max_length=RICH_TEXT_MAX)
+    #: The SEO overrides in this language (as the Turkish columns); null = the shop's own.
+    meta_title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=70)] | None = None
+    meta_description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)] | None = None
+    h1: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
+    summary: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] | None = None
 
     @field_validator("description", "seo_text")
     @classmethod
     def _clean_description(cls, text: str | None) -> str | None:
         return to_rich_html(text)
 
-    @field_validator("seo_title")
+    @field_validator("seo_title", "meta_title", "meta_description", "h1", "summary")
     @classmethod
     def _blank_title(cls, text: str | None) -> str | None:
         return text or None

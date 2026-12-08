@@ -53,4 +53,7 @@ def category_view(view: Any, translations: dict | None, lang: str | None) -> Any
         # never put at the foot of an English or Arabic page.
         view.seo_title = (t or {}).get("seo_title")
         view.seo_text = (t or {}).get("seo_text")
+        # Likewise the SEO overrides: the language's own or the shop's defaults.
+        for field in ("meta_title", "meta_description", "h1", "summary"):
+            setattr(view, field, (t or {}).get(field))
     return view

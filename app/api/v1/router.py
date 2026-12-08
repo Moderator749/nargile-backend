@@ -30,6 +30,8 @@ from app.api.v1.exchange_rates import router as exchange_rates_router
 from app.api.v1.payments import router as payments_router
 from app.api.v1.track import router as track_router
 from app.api.v1.stock_alerts import router as stock_alerts_router
+from app.api.v1.wholesale import admin_router as admin_wholesale_router
+from app.api.v1.wholesale import router as wholesale_router
 from app.api.v1.newsletter import router as newsletter_router
 from app.api.v1.integrations import router as integrations_router
 from app.api.v1.access import admin as admin_access_router
@@ -70,3 +72,5 @@ api_router.include_router(admin_access_router)
 api_router.include_router(integrations_router)
 api_router.include_router(track_router)
 api_router.include_router(stock_alerts_router)
+api_router.include_router(wholesale_router)
+api_router.include_router(admin_wholesale_router)

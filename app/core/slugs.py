@@ -23,7 +23,7 @@ PRODUCT_SLUG_MAX = 255
 STOREFRONT_PAGES = frozenset({
     "en", "ar", "tr", "api", "_next", "_", "abonelikten-cik", "account", "admin", "bilgi", "blog", "cart", "catalog", "checkout",
     "erisim-kisitli", "firsat-urunleri", "fiyat-katalogu", "images", "kargo-takip", "login", "magazalar", "marka", "onizleme", "order", "orders",
-    "product", "register", "sifre-yenile", "sifremi-unuttum", "sozlesmeler", "sss", "opengraph-image",
+    "product", "register", "sifre-yenile", "sifremi-unuttum", "sozlesmeler", "sss", "toptan-satis", "opengraph-image",
     "robots.txt", "sitemap.xml", "llms.txt", "favicon.ico", "icon.png", "apple-icon.png", "index.php",
     "apple-touch-icon.png", "apple-touch-icon-precomposed.png",
 })

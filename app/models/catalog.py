@@ -79,6 +79,14 @@ class Category(Base):
     # editor, cleaned); both null = the shop's.
     seo_title: Mapped[str | None] = mapped_column(String(160))
     seo_text: Mapped[str | None] = mapped_column(Text)
+    # Search snippet and heading overrides (the panel's "SEO" fields); null =
+    # the storefront's own (lib/categorySeo, then the generated defaults).
+    meta_title: Mapped[str | None] = mapped_column(String(70))
+    meta_description: Mapped[str | None] = mapped_column(String(160))
+    h1: Mapped[str | None] = mapped_column(String(120))
+    # One or two plain sentences above the grid ("Kısa özet"); the long guide
+    # stays in seo_text, under the products.
+    summary: Mapped[str | None] = mapped_column(String(300))
     # The name and description in the storefront's other languages:
     # {"en": {"name", "description"}, "ar": {...}} (app.schemas.i18n). Missing =
     # the Turkish above.
