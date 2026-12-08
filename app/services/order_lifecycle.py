@@ -8,11 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.catalog import Inventory, Product, ProductVariant
 from app.models.order import Carrier, Order, OrderStatus, PaymentMethod
-from app.models.user import User
+from app.models.user import SegmentType, User
 from app.services.checkout_engine import CENTRAL_STOCK, stock_on_hand
 from app.services.store_parameters import StoreParameters, load_parameters
 from app.services.wallet import award_for_paid_order
-from app.services import stock_alerts
+from app.services import havale, stock_alerts
 
 
 async def mark_paid(db: AsyncSession, order: Order, now: datetime) -> tuple[int, int]:
@@ -168,15 +168,19 @@ async def recover(db: AsyncSession, order: Order, now: datetime, *, paid: bool) 
 
 # "WhatsApp ile Kurtar": what the shop gives up of a failed card payment's
 # total — the virtual POS commission it no longer pays — to have it by transfer.
-# The store's havale tiers decide it (by default 5%, 7% from ₺30,000); this is
-# the rate when no tier is reached (no tiers set at all).
+# The havale rule decides it (app.services.havale): a Perakende order the
+# store's tiers (by default 5%, 7% from ₺30,000), a Kafe / Toptan / Bayi order
+# a fixed 5% at any total. This is the rate when no tier is reached (no tiers set).
 RECOVERY_DISCOUNT_RATE = Decimal("0.05")
 
 
 def recovery_rate(params: StoreParameters, order: Order) -> Decimal:
-    """The havale discount "WhatsApp ile Kurtar" offers this order: the store's
-    bank-transfer tier its goods subtotal reaches, as checkout judges it."""
-    return params.bank_transfer_rate(order.total_amount) or RECOVERY_DISCOUNT_RATE
+    """The havale discount "WhatsApp ile Kurtar" offers this order, by the havale
+    rule checkout uses (havale.transfer_rate): for Perakende the store's tier
+    its goods subtotal reaches; for a Kafe, Toptan or Bayi order a fixed 5%,
+    never the 7% step. On the whole order (it stands for the card commission)."""
+    segment = SegmentType(order.segment_code) if order.segment_code else None
+    return havale.transfer_rate(segment, order.total_amount, params) or RECOVERY_DISCOUNT_RATE
 
 
 def recovery_discount_for(order: Order, rate: Decimal) -> Decimal:

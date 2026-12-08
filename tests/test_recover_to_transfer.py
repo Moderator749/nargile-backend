@@ -6,13 +6,14 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.catalog import Inventory, ProductVariant, WarehouseType
 from app.models.order import Order, OrderItem, OrderStatus, PaymentMethod
-from app.models.user import User
+from app.models.user import SegmentType, User
 from app.services.order_tasks import cancel_expired_pending_orders
 from tests.conftest import auth_header
 
@@ -376,6 +377,22 @@ async def test_from_30000_the_offer_is_seven_percent_and_matches_the_amount(
     assert Decimal(data["recovery_discount"]) == Decimal("2100.00")  # 30.000,00 → 27.900,00
     payable = Decimal(data["total_amount"]) + Decimal(data["shipping_cost"]) - Decimal(data["discount_amount"])
     assert payable == Decimal("27900.00")
+
+
+@pytest.mark.parametrize("segment", [SegmentType.CAFE, SegmentType.WHOLESALE, SegmentType.DEALER], ids=lambda s: s.value)
+async def test_a_b2b_order_is_offered_a_fixed_five_percent_even_from_30000(
+    client: AsyncClient, db_session: AsyncSession, admin_user: User, customer_user: User, catalog, segment
+):
+    """The havale rule (app.services.havale): a Kafe, Toptan or Bayi order never
+    gets the retail 7% step — "WhatsApp ile Kurtar" offers it 5% at any total."""
+    variant, _ = catalog
+    headers = auth_header(admin_user)
+    order = await _failed_card_order(db_session, customer_user, variant, total="35100.00", segment_code=segment)
+    resp = await client.get(f"/api/v1/admin/orders/{order.id}", headers=headers)
+    assert Decimal(resp.json()["recovery_discount_percent"]) == Decimal("5")
+    data = (await client.post(_url(order.id), headers=headers)).json()
+    assert Decimal(data["recovery_discount_percent"]) == Decimal("5")
+    assert Decimal(data["recovery_discount"]) == Decimal("1755.00")  # 35.100,00 → 33.345,00
 
 
 async def test_a_recovered_order_keeps_the_rate_it_was_given(

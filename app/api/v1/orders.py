@@ -323,8 +323,8 @@ async def pay_by_transfer(
     db: AsyncSession = Depends(get_db),
 ):
     """"Havale/EFT ile tamamla" on a failed card payment's page: the same order,
-    its own goods, as a bank transfer at the store's havale rate (5%, 7% from
-    30,000 TL — `order_lifecycle.recovery_rate`), waiting 48 hours for the money.
+    its own goods, as a bank transfer at the havale rate (Perakende 5%, 7% from
+    30,000 TL; B2B a fixed 5% — `order_lifecycle.recovery_rate`), waiting 48 hours for the money.
     What "WhatsApp ile Kurtar" does from the panel (recover_to_transfer), done
     by the customer: its stock taken again (409 naming the lines when sold
     since, and the order left as it was).
