@@ -14,7 +14,10 @@ once per cart (see ``app.services.store_parameters``):
 - Volume discount ("ciro indirimi"): 5% for 30,000-49,999.99 TRY, 8% for >= 50,000
   — retail only
 - Bank transfer discount: 5% for 1-29,999.99 TRY, 7% for >= 30,000, applied
-  sequentially: on the amount left after the volume discount — retail only
+  sequentially: on the amount left after the volume discount — retail. A
+  Kafe, Toptan or Bayi line takes a fixed 5% instead, only where its product's
+  switch for that list is on, never the 7% step (``app.services.havale``, the
+  one rule checkout and the reports share)
 - Sultan Puan: granted when an order is paid (see app.services.wallet), by
   the loyalty parameters — retail only, and only while the program is on
 - Sultan Puan redemption: 1 point = `conversion_rate` TRY (₺1.00 by default),
@@ -84,6 +87,8 @@ from app.services.flash_sales import discounted_price, live_flash_sales
 from app.services.loyalty_service import get_user_loyalty_balance
 from app.services.wallet import net_paid, points_for
 from app.services.pricing_engine import calculate_line_total, pick_price_row, to_try
+from app.services import havale
+from app.services.havale import HAVALE_SWITCH  # noqa: F401 (re-exported)
 from app.services.tier_access import RESTRICTED_MESSAGE, hidden_product_ids, restrictions_for
 
 # ── Constants ────────────────────────────────────────────────────────────────
@@ -103,14 +108,7 @@ def try_amount(value: Decimal) -> str:
 CENTRAL_STOCK = WarehouseType.RETAIL_STOCK
 
 
-#: The product switch that gives each B2B list the havale discount, line by line
-#: ("Bayide / Toptanda / Kafede Havale / EFT İndirimi"). Retail has the
-#: cart-wide discount instead (app/services/perks.py).
-HAVALE_SWITCH: dict[SegmentType, str] = {
-    SegmentType.DEALER: "has_dealer_havale_discount",
-    SegmentType.WHOLESALE: "has_toptan_havale_discount",
-    SegmentType.CAFE: "has_cafe_havale_discount",
-}
+# HAVALE_SWITCH lives in app.services.havale (re-exported here for older imports).
 
 
 def shows_stock_count(code: SegmentType | None) -> bool:
@@ -653,11 +651,11 @@ class CheckoutEngine:
         if payment_method != PaymentMethod.BANK_TRANSFER:
             return Decimal("0.00"), Decimal("0.00")
 
-        rate = params.bank_transfer_rate(subtotal)
+        rate = havale.transfer_rate(SegmentType.RETAIL, subtotal, params)
         if not rate:
             return Decimal("0.00"), Decimal("0.00")
 
-        amount = ((subtotal if base is None else base) * rate).quantize(Decimal("0.01"))
+        amount = havale.discount_on(subtotal if base is None else base, rate)
         return rate, amount
 
     @staticmethod
@@ -670,23 +668,23 @@ class CheckoutEngine:
     ) -> tuple[Decimal, Decimal]:
         """A B2B list's havale discount: (rate, amount), on its own lines only.
 
-        Each line whose product has that list's switch on (HAVALE_SWITCH) is
-        marked `havale_eligible` whatever the payment (so the cart can say what a
-        transfer would take off); paid by transfer, it takes the standard havale
-        rate on its own line total — the list's tier price as charged — rounded
-        per line. The rate is the tier the whole cart's subtotal reaches, as for
-        a retail cart (by default 5%, 7% from 30,000 TRY). Lines without the
-        switch are charged in full; there is no cart-wide discount.
+        Each line whose product has that list's switch on (havale.HAVALE_SWITCH)
+        is marked `havale_eligible` whatever the payment (so the cart can say
+        what a transfer would take off); paid by transfer, it takes the B2B
+        rate — a fixed 5% at any cart value, never the retail 7% step
+        (havale.transfer_rate) — on its own line total, rounded per line. Lines
+        without the switch are charged in full; there is no cart-wide discount.
         """
-        switch = HAVALE_SWITCH[segment]
-        eligible = [item for item in items if getattr(item.product, switch)]
+        eligible = [item for item in items if havale.takes_havale(item.product, segment)]
         for item in eligible:
             item.havale_eligible = True
-        rate, _ = CheckoutEngine.calculate_discounts(subtotal, payment_method, params=params)
+        if payment_method != PaymentMethod.BANK_TRANSFER:
+            return Decimal("0.00"), Decimal("0.00")
+        rate = havale.transfer_rate(segment, subtotal, params)
         if not eligible or not rate:
             return Decimal("0.00"), Decimal("0.00")
         for item in eligible:
-            item.havale_discount = (item.line_total * rate).quantize(Decimal("0.01"))
+            item.havale_discount = havale.discount_on(item.line_total, rate)
         return rate, sum((item.havale_discount for item in eligible), Decimal("0.00"))
 
     # ── Cargo calculation ────────────────────────────────────────────────

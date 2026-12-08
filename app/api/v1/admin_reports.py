@@ -52,6 +52,23 @@ TopSort = Literal["quantity", "revenue"]
 ProfitBy = Literal["product", "category"]
 ProfitSort = Literal["profit", "margin", "revenue"]
 Threshold = Annotated[Decimal, Query(ge=0, le=100)]
+
+
+def _min_margins(
+    min_retail: Annotated[Decimal | None, Query(ge=-100, le=100)] = None,
+    min_cafe: Annotated[Decimal | None, Query(ge=-100, le=100)] = None,
+    min_wholesale: Annotated[Decimal | None, Query(ge=-100, le=100)] = None,
+    min_dealer: Annotated[Decimal | None, Query(ge=-100, le=100)] = None,
+) -> dict[SegmentType, Decimal]:
+    """"Fiyat Grubu Marjları": each group's minimum margin from the top bar; left out = the default."""
+    given = {
+        SegmentType.RETAIL: min_retail, SegmentType.CAFE: min_cafe,
+        SegmentType.WHOLESALE: min_wholesale, SegmentType.DEALER: min_dealer,
+    }
+    return {s: v for s, v in given.items() if v is not None}
+
+
+MinMargins = Annotated[dict, Depends(_min_margins)]
 Limit = Annotated[int, Query(ge=1, le=500)]
 
 
@@ -136,12 +153,12 @@ async def tier_margins(
     f: Filters,
     _admin: Admin,
     db: Db,
-    threshold: Threshold = DEFAULT_THRESHOLD,
+    mins: MinMargins,
     only_alerts: bool = False,
-    limit: Limit = 200,
+    limit: Annotated[int, Query(ge=1, le=EXPORT_LIMIT)] = 200,
 ):
     return await reports.tier_margins(
-        db, f, await current_rates(), threshold=threshold, only_alerts=only_alerts, limit=limit
+        db, f, await current_rates(), min_margins=mins, only_alerts=only_alerts, limit=limit
     )
 
 
@@ -228,6 +245,15 @@ def _profit_columns(by: str) -> list[Column]:
     ]
 
 
+STATUS_LABELS = {"loss": "Zararda", "low": "Düşük Marj", "ok": "Uygun"}
+
+
+def _havale(r, i: int, step: int):
+    """Group i's havale scenario `step` (0 = standard, 1 = Perakende's ≥30.000 step), or None."""
+    scenarios = r.tiers[i].havale
+    return scenarios[step] if len(scenarios) > step else None
+
+
 def _tier_columns() -> list[Column]:
     columns = [
         Column("Ürün Kodu", lambda r: r.code),
@@ -239,13 +265,27 @@ def _tier_columns() -> list[Column]:
     for i, segment in enumerate(SEGMENT_ORDER):
         label = SEGMENT_LABELS[segment]
         columns += [
+            Column(f"{label} Fiyatı (KDV dahil)", lambda r, i=i: r.tiers[i].price_incl_vat, "money"),
             Column(f"{label} Fiyatı (KDV hariç)", lambda r, i=i: r.tiers[i].price_excl_vat, "money"),
-            Column(f"{label} Marjı", lambda r, i=i: r.tiers[i].margin_percent, "percent"),
-            Column(f"{label} Havale ile Marj", lambda r, i=i: r.tiers[i].havale_margin_percent, "percent"),
+            Column(f"{label} Net Kâr (TL)", lambda r, i=i: r.tiers[i].profit, "money"),
+            Column(f"{label} Brüt Marj", lambda r, i=i: r.tiers[i].margin_percent, "percent"),
+            Column(f"{label} Maliyet Üzeri", lambda r, i=i: r.tiers[i].markup_percent, "percent"),
+            Column(f"{label} Havale Oranı", lambda r, i=i: (h := _havale(r, i, 0)) and h.rate_percent, "percent"),
+            Column(f"{label} Havale Fiyatı (KDV hariç)", lambda r, i=i: (h := _havale(r, i, 0)) and h.price_excl_vat, "money"),
+            Column(f"{label} Havale Net Kâr (TL)", lambda r, i=i: (h := _havale(r, i, 0)) and h.profit, "money"),
+            Column(f"{label} Havale Brüt Marj", lambda r, i=i: (h := _havale(r, i, 0)) and h.margin_percent, "percent"),
+            Column(f"{label} Havale Maliyet Üzeri", lambda r, i=i: (h := _havale(r, i, 0)) and h.markup_percent, "percent"),
         ]
+        if segment == SegmentType.RETAIL:
+            columns += [
+                Column(f"{label} ≥30.000 TL Havale Oranı", lambda r, i=i: (h := _havale(r, i, 1)) and h.rate_percent, "percent"),
+                Column(f"{label} ≥30.000 TL Havale Net Kâr (TL)", lambda r, i=i: (h := _havale(r, i, 1)) and h.profit, "money"),
+                Column(f"{label} ≥30.000 TL Havale Brüt Marj", lambda r, i=i: (h := _havale(r, i, 1)) and h.margin_percent, "percent"),
+            ]
+        columns.append(Column(f"{label} Durum", lambda r, i=i: STATUS_LABELS.get(r.tiers[i].status or "", "")))
     return columns + [
         Column("En Düşük Marj", lambda r: r.lowest_margin_percent, "percent"),
-        Column("Marj Erozyonu", lambda r: r.alert, "bool"),
+        Column("Durum", lambda r: STATUS_LABELS.get(r.status or "", "")),
     ]
 
 
@@ -334,6 +374,7 @@ async def export(
     f: Filters,
     _admin: Admin,
     db: Db,
+    mins: MinMargins,
     by: By = "product",
     sort: Literal["quantity", "revenue", "profit", "margin"] = "revenue",
     days: Annotated[int, Query(ge=7, le=365)] = 60,
@@ -377,9 +418,7 @@ async def export(
         columns = _profit_columns(profit_by)
     elif report == "tier-margins":
         title, columns = "Fiyat Grubu Marjları", _tier_columns()
-        rows = await reports.tier_margins(
-            db, f, rates, threshold=threshold, only_alerts=only_alerts, limit=EXPORT_LIMIT
-        )
+        rows = await reports.tier_margins(db, f, rates, min_margins=mins, only_alerts=only_alerts, limit=EXPORT_LIMIT)
     elif report == "missing-costs":
         title, columns = "Maliyeti Eksik Ürünler", MISSING_COLUMNS
         rows = await reports.missing_costs(db, f, rates, now=now, limit=EXPORT_LIMIT)
@@ -394,8 +433,12 @@ async def export(
         rows = (await reports.viewed_pages(db, f, limit=EXPORT_LIMIT)).rows
 
     subtitle = await _describe(db, f, as_of_today=report in AS_OF_TODAY)
-    if report in ("profitability", "tier-margins"):
+    if report == "profitability":
         subtitle += f" · Marj eşiği: %{threshold}"
+    if report == "tier-margins":
+        m = {**reports.DEFAULT_MIN_MARGINS, **(mins or {})}
+        subtitle += " · Asgari marj: " + ", ".join(f"{SEGMENT_LABELS[s]} %{m[s]}" for s in SEGMENT_ORDER)
+        subtitle += " · Havale: Perakende %5 / ≥30.000 TL %7, Kafe-Toptan-Bayi sabit %5 (ürünün grup anahtarı açıksa)"
     if report == "missing-costs":
         subtitle += " · Satışlar: son 90 gün"
     if report == "out-of-stock":

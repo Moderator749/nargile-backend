@@ -337,32 +337,35 @@ async def test_list_price_margins_per_group_raise_the_erosion_alert(client, admi
     assert [r["code"] for r in rows] == [shop.a.base_code, shop.e.base_code, shop.c.base_code]
     a, e, c = rows
     tiers = {t["segment"]: t for t in a["tiers"]}
-    # Perakende: 1000 against 500, and 930 after the 7% a large transfer takes.
+    # Perakende: 1000 against 500; by havale 5% (950.00) and, from ₺30,000, 7% (930.00).
     retail = tiers["RETAIL"]
-    assert (D(retail["margin_percent"]), D(retail["havale_rate_percent"]), D(retail["havale_price_excl_vat"])) == (
-        D("50.0"), D("7.0"), D("930.00")
-    )
-    assert D(retail["havale_margin_percent"]) == D("46.2") and retail["below_threshold"] is False
-    # Bayi at 550 against 500 is 9.1%; paid by havale, 511.50 leaves 2.2%.
+    assert (D(retail["margin_percent"]), D(retail["profit"]), D(retail["markup_percent"])) == (D("50.0"), D("500.00"), D("100.0"))
+    assert [(D(h["rate_percent"]), D(h["price_excl_vat"]), D(h["margin_percent"])) for h in retail["havale"]] == [
+        (D("5.0"), D("950.00"), D("47.4")), (D("7.0"), D("930.00"), D("46.2")),
+    ]
+    assert D(retail["havale_rate_percent"]) == D("5.0") and retail["status"] == "ok"
+    # Bayi at 550 against 500 is 9.1%; by havale a fixed 5% (522.50) leaves 4.3% —
+    # under Bayi's own minimum (5%): "low". Never the retail 7%.
     dealer = tiers["DEALER"]
-    assert D(dealer["margin_percent"]) == D("9.1") and D(dealer["havale_margin_percent"]) == D("2.2")
-    assert dealer["below_threshold"] is True and D(a["lowest_margin_percent"]) == D("2.2")
-    assert tiers["CAFE"]["price_excl_vat"] is None and tiers["CAFE"]["havale_margin_percent"] is None
-    assert a["alert"] is True
-    # E's cost is USD 10 at today's 40: 400 against Bayi's 450, and E's Bayi
-    # price never takes the havale discount — its switch is off.
+    assert D(dealer["margin_percent"]) == D("9.1") and D(dealer["havale_margin_percent"]) == D("4.3")
+    assert [D(h["rate_percent"]) for h in dealer["havale"]] == [D("5.0")]
+    assert dealer["status"] == "low" and D(dealer["min_margin_percent"]) == D("5")
+    assert D(a["lowest_margin_percent"]) == D("4.3") and a["status"] == "low" and a["alert"] is True
+    assert tiers["CAFE"]["price_excl_vat"] is None and tiers["CAFE"]["status"] is None
+    # E's cost is USD 10 at today's 40: 400 against Bayi's 450 (11.1%, over Bayi's
+    # 5%), and E's Bayi price never takes the havale discount — its switch is off.
     e_dealer = next(t for t in e["tiers"] if t["segment"] == "DEALER")
-    assert e_dealer["havale_rate_percent"] is None and e_dealer["havale_margin_percent"] is None
-    assert D(e["cost"]) == D("400.00") and D(e["lowest_margin_percent"]) == D("11.1") and e["alert"] is True
-    assert c["alert"] is False and c["lowest_margin_percent"] is None
+    assert e_dealer["havale"] == [] and e_dealer["havale_margin_percent"] is None and e_dealer["status"] == "ok"
+    assert D(e["cost"]) == D("400.00") and D(e["lowest_margin_percent"]) == D("11.1") and e["alert"] is False
+    assert c["alert"] is False and c["lowest_margin_percent"] is None and c["status"] is None
 
     alerts = await _get(client, admin_user, "tier-margins", {"brand_id": shop.brand.id, "only_alerts": "true"})
-    assert [r["code"] for r in alerts] == [shop.a.base_code, shop.e.base_code]
-    # At 5% only the transfer's erosion of A's Bayi price is left; at 2%, nothing.
-    five = await _get(client, admin_user, "tier-margins", {"brand_id": shop.brand.id, "threshold": "5", "only_alerts": "true"})
-    assert [r["code"] for r in five] == [shop.a.base_code]
-    two = await _get(client, admin_user, "tier-margins", {"brand_id": shop.brand.id, "threshold": "2", "only_alerts": "true"})
-    assert two == []
+    assert [r["code"] for r in alerts] == [shop.a.base_code]
+    # Bayi's minimum at 4%: A's 4.3 clears it; at 12%, E's 11.1 does not either.
+    four = await _get(client, admin_user, "tier-margins", {"brand_id": shop.brand.id, "min_dealer": "4", "only_alerts": "true"})
+    assert four == []
+    twelve = await _get(client, admin_user, "tier-margins", {"brand_id": shop.brand.id, "min_dealer": "12", "only_alerts": "true"})
+    assert [r["code"] for r in twelve] == [shop.a.base_code, shop.e.base_code]
 
 
 # ── Stock and missing costs ──────────────────────────────────────────────────

@@ -5,8 +5,8 @@ list's* switch on — and only on those.
 The havale discount is otherwise a retail perk, taken off a retail cart as a
 whole; a B2B account pays its tier price net. The three switches make it a
 per-product affair for the bayi, toptan and kafe lists, each reading its own:
-a switched-on line takes the standard havale rate (the tier the whole cart
-reaches) on its own line total at that list's price, and every other line —
+a switched-on line takes a fixed 5% (app.services.havale; never the retail
+7% step) on its own line total at that list's price, and every other line —
 including one switched on for another list — is charged in full.
 """
 
@@ -144,17 +144,18 @@ async def test_by_card_nothing_comes_off_but_the_line_says_it_would(client: Asyn
 
 
 @pytest.mark.parametrize("segment", B2B, ids=lambda s: s.value)
-async def test_the_rate_is_the_tier_of_the_whole_cart(client: AsyncClient, db_session, segments, segment):
+async def test_a_b2b_cart_never_reaches_the_retail_7_percent_step(client: AsyncClient, db_session, segments, segment):
+    """B2B havale is a fixed 5% (app.services.havale): a 32,000 TL cart, past the
+    retail ladder's 30,000 step, still takes 5% — off its switched-on line alone."""
     cart = await _cart_for(db_session, segments, segment)
     firm = await _firm(client, db_session, segments, segment)
-    # 2,000 switched on + 30,000 not: the cart reaches the 7% tier, taken off the 2,000 alone.
     quote = await _quote(client, firm, [(cart["mine"], 2), (cart["big"], 2)])
     assert D(quote["subtotal"]) == D("32000.00")
-    assert D(quote["discount_rate"]) == D("0.07")
-    assert D(_line(quote, cart["mine"])["havale_discount"]) == D("140.00")
+    assert D(quote["discount_rate"]) == D("0.05")
+    assert D(_line(quote, cart["mine"])["havale_discount"]) == D("100.00")
     assert D(_line(quote, cart["big"])["havale_discount"]) == D("0.00")
-    assert D(quote["discount_amount"]) == D("140.00")
-    assert D(quote["net_total"]) == D("31860.00")
+    assert D(quote["discount_amount"]) == D("100.00")
+    assert D(quote["net_total"]) == D("31900.00")
 
 
 async def test_without_its_switched_on_line_a_list_pays_in_full(client: AsyncClient, db_session, segments):

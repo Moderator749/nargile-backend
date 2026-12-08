@@ -39,6 +39,7 @@ from app.schemas.reports import (
     SegmentRow,
     SlowMoverRow,
     SummaryRead,
+    HavaleScenario,
     TierMargin,
     TierMarginRow,
     TopRow,
@@ -50,7 +51,9 @@ from app.schemas.reports import (
     ViewedProductsRead,
 )
 from app.services.categories import category_subtree_ids, products_in
-from app.services.checkout_engine import CENTRAL_STOCK, HAVALE_SWITCH
+from app.services import havale
+from app.services.checkout_engine import CENTRAL_STOCK
+from app.services.pricing_engine import pick_price_row, try_price
 from app.services.exchange_rates import RatesUnavailable, get_rates
 from app.services.page_views import page_label
 from app.services.store_parameters import load_parameters
@@ -659,17 +662,99 @@ async def missing_costs(
     ]
 
 
-def _price_excl_try(rows: list[VariantPrice], rates: dict[str, Decimal]) -> Decimal | None:
-    """A group's price before VAT in TRY: its TRY row when it has one (as
-    checkout charges), else its foreign row at today's rate."""
+#: "Fiyat Grubu Marjları": each group's minimum margin by default (the top
+#: bar sets its own): a list price is "low" under it, a "loss" under 0.
+DEFAULT_MIN_MARGINS: dict[SegmentType, Decimal] = {
+    SegmentType.RETAIL: Decimal("20"),
+    SegmentType.CAFE: Decimal("15"),
+    SegmentType.WHOLESALE: Decimal("10"),
+    SegmentType.DEALER: Decimal("5"),
+}
+
+
+def _list_price(rows: list[VariantPrice], segment: SegmentType, rates: dict[str, Decimal]) -> tuple[Decimal, Decimal, Decimal] | None:
+    """A group's list price in TRY as checkout charges it: (after VAT, before
+    VAT, VAT %). The row checkout picks (pricing_engine.pick_price_row); a TRY
+    row as stored, a foreign one at today's rate rounded the way the cart
+    rounds it (whole lira for Perakende); None when unpriced or no rate."""
     if not rows:
         return None
-    row = next((r for r in rows if CurrencyType(r.currency) == CurrencyType.TRY), rows[0])
+    row = pick_price_row(rows, rows[0].segment_id)
     currency = CurrencyType(row.currency)
+    vat = Decimal(row.vat_rate)
     if currency == CurrencyType.TRY:
-        return row.price_excl_tax
+        return row.price_incl_tax, row.price_excl_tax, vat
     rate = rates.get(currency.value)
-    return (row.price_excl_tax * rate).quantize(CENT) if rate else None
+    if not rate:
+        return None
+    incl = try_price(row.price_incl_tax * rate, retail=segment == SegmentType.RETAIL)
+    return incl, havale.excl_vat(incl, vat), vat
+
+
+def _status(margin: Decimal | None, minimum: Decimal) -> str | None:
+    if margin is None:
+        return None
+    return "loss" if margin < 0 else "low" if margin < minimum else "ok"
+
+
+STATUS_RANK = {"loss": 0, "low": 1, "ok": 2}
+
+
+def tier_margin(
+    segment: SegmentType,
+    listed: tuple[Decimal, Decimal, Decimal] | None,
+    cost: Decimal,
+    product: Product,
+    params,
+    minimum: Decimal,
+) -> TierMargin:
+    """One group's cell: its list price against the cost, and every havale
+    price it can be paid at (app.services.havale — the figures its cart is charged)."""
+    if listed is None:
+        return TierMargin(
+            segment=segment, price_incl_vat=None, price_excl_vat=None, vat_rate_percent=None, profit=None,
+            margin_percent=None, markup_percent=None, havale=[], havale_rate_percent=None,
+            havale_price_excl_vat=None, havale_margin_percent=None, min_margin_percent=minimum,
+            status=None, below_threshold=False,
+        )
+    incl, excl, vat = listed
+    scenarios = []
+    if havale.takes_havale(product, segment):
+        for option in havale.options(segment, params):
+            off = havale.discount_on(incl, option.rate)
+            net_excl = havale.excl_vat(incl - off, vat)
+            scenarios.append(HavaleScenario(
+                rate_percent=(option.rate * 100).quantize(TENTH),
+                from_subtotal=option.from_subtotal,
+                below_subtotal=option.below,
+                discount_incl_vat=off,
+                discount_excl_vat=excl - net_excl,
+                price_incl_vat=incl - off,
+                price_excl_vat=net_excl,
+                profit=net_excl - cost,
+                margin_percent=_percent(net_excl - cost, net_excl),
+                markup_percent=_percent(net_excl - cost, cost),
+            ))
+    margin = _percent(excl - cost, excl)
+    first = scenarios[0] if scenarios else None
+    judged = min((m for m in (margin, first.margin_percent if first else None) if m is not None), default=None)
+    status = _status(judged, minimum)
+    return TierMargin(
+        segment=segment,
+        price_incl_vat=incl,
+        price_excl_vat=excl,
+        vat_rate_percent=vat,
+        profit=excl - cost,
+        margin_percent=margin,
+        markup_percent=_percent(excl - cost, cost),
+        havale=scenarios,
+        havale_rate_percent=first.rate_percent if first else None,
+        havale_price_excl_vat=first.price_excl_vat if first else None,
+        havale_margin_percent=first.margin_percent if first else None,
+        min_margin_percent=minimum,
+        status=status,
+        below_threshold=status in ("loss", "low"),
+    )
 
 
 async def tier_margins(
@@ -677,7 +762,7 @@ async def tier_margins(
     f: ReportFilters,
     rates: dict[str, Decimal],
     *,
-    threshold: Decimal,
+    min_margins: dict[SegmentType, Decimal] | None = None,
     only_alerts: bool,
     limit: int,
 ) -> list[TierMarginRow]:
@@ -685,15 +770,17 @@ async def tier_margins(
     today, lowest margin first. Prices are product-wide in practice, so the
     first colour on sale stands for the product.
 
-    Beside each list margin, the margin after the havale discount at the
-    ladder's highest rate — the worst a transfer can do to it: on every
-    Perakende price (a retail cart takes it whole), and on a Kafe, Toptan or
-    Bayi price when the product's switch for that group is on, as checkout
-    gives it (HAVALE_SWITCH). The volume discount is a retail cart's, not a
+    Beside each list price, every havale price the group can be paid at, by
+    the rules checkout charges (app.services.havale): Perakende's ladder steps
+    (5%, and 7% from ₺30,000), a Kafe / Toptan / Bayi price's fixed 5% only
+    where the product's switch for that group is on — never 7%, and nothing
+    at all when the switch is off. Each group is judged against its own
+    minimum margin (`min_margins`, DEFAULT_MIN_MARGINS) on its list price and
+    its standard havale price. The volume discount is a retail cart's, not a
     price's, and is left out.
     """
+    minimums = {**DEFAULT_MIN_MARGINS, **(min_margins or {})}
     params = await load_parameters(db)
-    havale = max((tier.rate for tier in params.bank_transfer_tiers), default=Decimal(0))
     now_cost = cost_today(rates)
     first = (
         select(ProductVariant.id, ProductVariant.product_id, now_cost.label("cost"))
@@ -722,31 +809,19 @@ async def tier_margins(
 
     out = []
     for variant_id, cost, product, category, brand in products:
-        cost = Decimal(cost)
-        tiers = []
-        for segment in SEGMENT_ORDER:
-            price = _price_excl_try(prices.get((variant_id, segment), []), rates)
-            margin = _percent(price - cost, price) if price else None
-            takes_havale = havale > 0 and (
-                segment == SegmentType.RETAIL or getattr(product, HAVALE_SWITCH[segment])
-            )
-            havale_price = (price * (1 - havale)).quantize(CENT, rounding=ROUND_HALF_UP) if price and takes_havale else None
-            havale_margin = _percent(havale_price - cost, havale_price) if havale_price else None
-            worst = min((m for m in (margin, havale_margin) if m is not None), default=None)
-            tiers.append(TierMargin(
-                segment=segment,
-                price_excl_vat=price,
-                margin_percent=margin,
-                havale_rate_percent=(havale * 100).quantize(TENTH) if havale_price is not None else None,
-                havale_price_excl_vat=havale_price,
-                havale_margin_percent=havale_margin,
-                below_threshold=worst is not None and worst < threshold,
-            ))
+        cost = _money(cost)
+        tiers = [
+            tier_margin(segment, _list_price(prices.get((variant_id, segment), []), segment, rates), cost, product,
+                        params, minimums[segment])
+            for segment in SEGMENT_ORDER
+        ]
         known = [m for t in tiers for m in (t.margin_percent, t.havale_margin_percent) if m is not None]
+        statuses = [t.status for t in tiers if t.status]
         row = TierMarginRow(
             product_id=product.id, code=product.base_code, name=product.name, category=category, brand=brand,
-            cost=_money(cost), tiers=tiers,
+            cost=cost, tiers=tiers,
             lowest_margin_percent=min(known) if known else None,
+            status=min(statuses, key=STATUS_RANK.__getitem__) if statuses else None,
             alert=any(t.below_threshold for t in tiers),
         )
         if row.alert or not only_alerts:

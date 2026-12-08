@@ -150,16 +150,49 @@ class ProfitRow(BaseModel):
     below_threshold: bool
 
 
+class HavaleScenario(BaseModel):
+    """A group's price paid by havale/EFT at one rate it can get
+    (app.services.havale): for Perakende each step of the ladder (by default
+    5% from ₺1 and 7% from ₺30,000), for Kafe / Toptan / Bayi the fixed 5%."""
+
+    rate_percent: Decimal
+    # The cart subtotal the rate starts at, and where the next step takes over.
+    from_subtotal: Decimal
+    below_subtotal: Decimal | None
+    discount_incl_vat: Decimal
+    discount_excl_vat: Decimal
+    price_incl_vat: Decimal
+    price_excl_vat: Decimal
+    # Net profit per unit before VAT: the price paid less the cost.
+    profit: Decimal
+    # Of the price ("brüt marj") and on the cost ("maliyet üzeri", the Cetvel's).
+    margin_percent: Decimal | None
+    markup_percent: Decimal | None
+
+
+MarginStatus = Literal["loss", "low", "ok"]
+
+
 class TierMargin(BaseModel):
     segment: SegmentType
+    price_incl_vat: Decimal | None
     price_excl_vat: Decimal | None
+    vat_rate_percent: Decimal | None
+    profit: Decimal | None
     margin_percent: Decimal | None
-    # Paid by havale/EFT at the highest rate the ladder gives (by default 7%,
-    # from ₺30,000): None when this group's price never takes the discount.
+    markup_percent: Decimal | None
+    # Every havale rate this group's price can get; empty when it never takes
+    # the discount (a B2B list whose product switch is off).
+    havale: list[HavaleScenario] = []
+    # The first of them (Perakende's standard step, B2B's only one), flat.
     havale_rate_percent: Decimal | None
     havale_price_excl_vat: Decimal | None
     havale_margin_percent: Decimal | None
-    # Either margin under the threshold.
+    # The group's minimum margin, and where it stands against it — judged on
+    # the list price and its standard havale price, whichever is lower:
+    # "loss" under 0, "low" under the minimum, "ok" otherwise; None unpriced.
+    min_margin_percent: Decimal
+    status: MarginStatus | None = None
     below_threshold: bool
 
 
@@ -175,6 +208,8 @@ class TierMarginRow(BaseModel):
     cost: Decimal
     tiers: list[TierMargin]
     lowest_margin_percent: Decimal | None
+    # The worst of its groups' statuses.
+    status: MarginStatus | None = None
     alert: bool
 
 
