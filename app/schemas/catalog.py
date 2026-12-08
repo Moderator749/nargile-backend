@@ -160,6 +160,10 @@ class CatalogProductRead(ProductRead):
     # gives it line by line. Always false for a guest and a retail account,
     # whose havale discount is the cart-wide one.
     segment_havale: bool = False
+    # Approved customer reviews only (app.services.reviews): the average to one
+    # decimal and how many; None / 0 without one — then no stars anywhere.
+    rating_average: Decimal | None = None
+    rating_count: int = 0
     # The languages it is translated into, Turkish first: the storefront links
     # and indexes an English or Arabic page only where one exists. With ?lang=
     # the text fields above are already in that language (app.services.localize).

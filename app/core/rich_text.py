@@ -88,3 +88,22 @@ def html_to_text(value: str | None) -> str:
     text = _BLOCK_END.sub(" ", value)
     text = html.unescape(_TAG.sub("", text))
     return re.sub(r"\s+", " ", text).strip()
+
+
+#: A buying guide (/rehber) may also hold comparison tables.
+GUIDE_TAGS = ALLOWED_TAGS | {"table", "thead", "tbody", "tr", "th", "td", "caption"}
+
+
+def sanitize_guide_html(value: str | None) -> str:
+    """A guide's body: the editor's tags plus tables, links as everywhere."""
+    if not value or not value.strip():
+        return ""
+    cleaned = nh3.clean(
+        value,
+        tags=set(GUIDE_TAGS),
+        attributes={tag: set(attrs) for tag, attrs in ALLOWED_ATTRIBUTES.items()},
+        url_schemes=set(URL_SCHEMES),
+        link_rel="noopener noreferrer",
+        strip_comments=True,
+    )
+    return re.sub(r"<p>(?:\s|&nbsp;|<br\s*/?>)*</p>", "", cleaned).strip()

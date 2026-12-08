@@ -46,6 +46,7 @@ from app.schemas.i18n import Locale
 from app.services import localize, slug_redirects
 from app.services.categories import THIN_LISTING, category_subtree, memberships, products_in, ranked_order
 from app.services.search_synonyms import squashed, synonym_categories, synonym_subtree
+from app.services import reviews
 from app.services.checkout_engine import CENTRAL_STOCK, HAVALE_SWITCH, shows_stock_count, stock_on_hand
 from app.services.exchange_rates import Rates, RatesUnavailable, get_rates
 from app.services.pricing_engine import CENT, ERP_PLACES, pick_price_row, row_in_try, to_try
@@ -389,6 +390,7 @@ async def _catalog_view(
         db, (v.id for p in products for v in p.variants), datetime.now(timezone.utc)
     )
     brands = await _brand_terms(db)
+    ratings = await reviews.summaries(db, (p.id for p in products))
 
     views = []
     for product in products:
@@ -428,6 +430,8 @@ async def _catalog_view(
                 **localize.product_view(view, product.translations, lang),
                 variants=variants,
                 segment_havale=segment in HAVALE_SWITCH and bool(getattr(product, HAVALE_SWITCH[segment])),
+                rating_average=ratings.get(product.id, (None, 0))[0],
+                rating_count=ratings.get(product.id, (None, 0))[1],
             )
         )
     return views

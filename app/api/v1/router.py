@@ -31,6 +31,10 @@ from app.api.v1.payments import router as payments_router
 from app.api.v1.track import router as track_router
 from app.api.v1.stock_alerts import router as stock_alerts_router
 from app.api.v1.wholesale import admin_router as admin_wholesale_router
+from app.api.v1.reviews import admin_router as admin_reviews_router
+from app.api.v1.reviews import router as reviews_router
+from app.api.v1.guides import admin_router as admin_guides_router
+from app.api.v1.guides import router as guides_router
 from app.api.v1.wholesale import router as wholesale_router
 from app.api.v1.newsletter import router as newsletter_router
 from app.api.v1.integrations import router as integrations_router
@@ -74,3 +78,7 @@ api_router.include_router(track_router)
 api_router.include_router(stock_alerts_router)
 api_router.include_router(wholesale_router)
 api_router.include_router(admin_wholesale_router)
+api_router.include_router(reviews_router)
+api_router.include_router(admin_reviews_router)
+api_router.include_router(guides_router)
+api_router.include_router(admin_guides_router)
