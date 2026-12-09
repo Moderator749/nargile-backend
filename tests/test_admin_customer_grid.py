@@ -339,6 +339,34 @@ async def test_a_page_shows_a_standing_application_without_deciding_it(
     assert page["segment"] == "RETAIL"  # reading it grants nothing
 
 
+async def test_a_standing_application_is_decided_from_the_customer_page(
+    client: AsyncClient, db_session: AsyncSession, admin_user: User, customer_user: User
+):
+    await client.post("/api/v1/me/b2b-application", headers=auth_header(customer_user), json={
+        "segment": "DEALER", "company_title": "Köşe Kafe Ltd.", "tax_number": "1234567890",
+    })
+    page = await _page(client, admin_user, str(customer_user.id))
+    application = page["application"]
+    assert (application["status"], application["requested_segment"]) == ("PENDING", "DEALER")
+    assert application["company_title"] == "Köşe Kafe Ltd."
+    queue = await client.get("/api/v1/admin/b2b-applications", headers=auth_header(admin_user))
+    mine = [a["id"] for a in queue.json() if a["user_id"] == str(customer_user.id)]
+    assert mine == [application["id"]]
+
+    resp = await client.post(
+        f"/api/v1/admin/b2b-applications/{application['id']}/approve",
+        headers=auth_header(admin_user), json={"segment": None},
+    )
+    assert resp.status_code == 200
+    # The tests share one session (a request gets a fresh one): reload the cached tier.
+    await db_session.refresh(customer_user, ["segment_id", "segment"])
+    page = await _page(client, admin_user, str(customer_user.id))
+    assert (page["segment"], page["application"]["status"]) == ("DEALER", "APPROVED")
+    queue = await client.get("/api/v1/admin/b2b-applications", headers=auth_header(admin_user))
+    # Gone from the Müşteriler queue, and so from its count.
+    assert all(a["user_id"] != str(customer_user.id) for a in queue.json())
+
+
 async def test_a_customer_who_does_not_exist_is_a_404(client: AsyncClient, admin_user: User):
     resp = await client.get(f"/api/v1/admin/customers/{uuid.uuid4()}", headers=auth_header(admin_user))
     assert resp.status_code == 404

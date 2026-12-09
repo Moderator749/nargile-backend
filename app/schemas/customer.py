@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.core.tr_identity import normalize_tax_id
 from app.models.user import AccountType, AddressKind, BillingEntity, InternationalKind, SegmentType
+from app.schemas.b2b import B2BApplicationRead
 
 
 class CustomerSort(str, enum.Enum):
@@ -124,9 +125,12 @@ class AdminCustomerDetail(BaseModel):
     profile: CustomerProfileRead | None
     addresses: list[CustomerAddressRead]
     # Their standing Kafe/Toptan/Bayi request, if they made one from their
-    # account page. Decided from the applications queue, not here.
+    # account page. Decided from the applications queue or from the customer's
+    # own page, through the same approve / reject endpoints.
     application_status: str | None = None
     requested_segment: SegmentType | None = None
+    # The latest application in full (id for approve / reject, the firm it names).
+    application: B2BApplicationRead | None = None
 
 
 class SavedAddress(BaseModel):

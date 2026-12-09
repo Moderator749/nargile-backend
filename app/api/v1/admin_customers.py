@@ -270,6 +270,7 @@ async def _detail(db: AsyncSession, user_id: uuid.UUID, viewer: User) -> AdminCu
         if application
         else None,
         requested_segment=application.requested_segment if application else None,
+        application=application_read(application, user) if application else None,
     )
 
 
