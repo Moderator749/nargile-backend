@@ -52,7 +52,9 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: str | None = None
     SMTP_STARTTLS: bool = True
     SMTP_TIMEOUT: int = 15
-    MAIL_FROM: str = "siparis@nargilemalzemesi.com"
+    MAIL_FROM: str = "destek@nargilemalzemesi.com"
+    # Where a customer's reply lands: the support mailbox, whatever MAIL_FROM is.
+    MAIL_REPLY_TO: str = "destek@nargilemalzemesi.com"
     MAIL_FROM_NAME: str = "Nargile Malzemesi"
     SHOP_NAME: str = "Nargile Malzemesi"
     SHOP_URL: str = "https://nargilemalzemesi.com"
@@ -62,7 +64,10 @@ class Settings(BaseSettings):
     # exactly — the bare domain answers with a redirect, and a mail provider
     # does not follow one with its POST.
     UNSUBSCRIBE_BASE_URL: str = "https://www.nargilemalzemesi.com"
-    SHOP_SUPPORT_PHONE: str = "0850 000 00 00"
+    # The shop's published contacts (storefront src/lib/contact.ts), printed in
+    # the footer of every customer e-mail.
+    SHOP_SUPPORT_PHONE: str = "0212 553 05 92"
+    SHOP_SUPPORT_EMAIL: str = "destek@nargilemalzemesi.com"
     # Who hears of a new /toptan-satis application by e-mail: a comma-separated
     # list; blank = every active admin (SUPER_ADMIN / ADMIN) with an address.
     WHOLESALE_NOTIFY_EMAILS: str = ""

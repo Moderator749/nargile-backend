@@ -33,6 +33,8 @@ def _build(mail: Mail) -> EmailMessage:
     msg["Subject"] = mail.subject
     msg["From"] = formataddr((settings.MAIL_FROM_NAME, settings.MAIL_FROM))
     msg["To"] = mail.to
+    if settings.MAIL_REPLY_TO:
+        msg["Reply-To"] = settings.MAIL_REPLY_TO
     for name, value in mail.headers.items():
         msg[name] = value
     msg.set_content(mail.text)

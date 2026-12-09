@@ -78,6 +78,8 @@ def resend_message(to: str, subject: str, text: str, html: str, headers: dict[st
         "text": text,
         "html": html,
     }
+    if settings.MAIL_REPLY_TO:
+        message["reply_to"] = settings.MAIL_REPLY_TO
     if headers:
         message["headers"] = headers
     return message

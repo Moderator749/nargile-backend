@@ -75,7 +75,7 @@ def order_shipped(
             payment_note,
             "",
             f"Bizi tercih ettiğiniz için teşekkür ederiz.\n{settings.SHOP_NAME}\n{settings.SHOP_URL}",
-            f"Sorularınız için: {settings.SHOP_SUPPORT_PHONE}",
+            f"Sorularınız için: {settings.SHOP_SUPPORT_PHONE} · {settings.SHOP_SUPPORT_EMAIL}",
         ]
     )
 
@@ -102,7 +102,7 @@ def order_shipped(
   <p>Bizi tercih ettiğiniz için teşekkür ederiz.<br />
     <strong>{settings.SHOP_NAME}</strong><br />
     <a href="{settings.SHOP_URL}" style="color:#b4122b">{settings.SHOP_URL}</a><br />
-    <span style="{_MUTED}">Sorularınız için: {settings.SHOP_SUPPORT_PHONE}</span>
+    <span style="{_MUTED}">Sorularınız için: {settings.SHOP_SUPPORT_PHONE} · <a href="mailto:{settings.SHOP_SUPPORT_EMAIL}" style="color:#b4122b">{settings.SHOP_SUPPORT_EMAIL}</a></span>
   </p>
 </div>"""
 

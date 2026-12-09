@@ -137,7 +137,7 @@ def reminder_mail(order: Order, user: User, step: int, banks: list[Account]) -> 
             f"{text_label}: {link}",
             "",
             f"{settings.SHOP_NAME}\n{settings.SHOP_URL}",
-            f"Sorularınız için: {settings.SHOP_SUPPORT_PHONE}",
+            f"Sorularınız için: {settings.SHOP_SUPPORT_PHONE} · {settings.SHOP_SUPPORT_EMAIL}",
         ]
     )
     bank_html = "".join(
@@ -154,7 +154,7 @@ def reminder_mail(order: Order, user: User, step: int, banks: list[Account]) -> 
   <p>Lütfen açıklamaya sipariş numaranızı yazınız.</p>
   <p><a href="{escape(link)}" style="color:#b4122b">{escape(link_label)} →</a></p>
   <p><strong>{escape(settings.SHOP_NAME)}</strong><br />
-    <span style="color:#6e6e73;font-size:13px">Sorularınız için: {escape(settings.SHOP_SUPPORT_PHONE)}</span></p>
+    <span style="color:#6e6e73;font-size:13px">Sorularınız için: {escape(settings.SHOP_SUPPORT_PHONE)} · <a href="mailto:{escape(settings.SHOP_SUPPORT_EMAIL)}" style="color:#b4122b">{escape(settings.SHOP_SUPPORT_EMAIL)}</a></span></p>
 </div>"""
     subject = "Havale/EFT ödemeniz bekleniyor" if step == 1 else "Siparişinizin ödemesi bekleniyor"
     return mailer.Mail(to=user.email, subject=f"{subject} · {order.order_number}", text=text, html=html)
