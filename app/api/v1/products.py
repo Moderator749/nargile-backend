@@ -718,13 +718,16 @@ async def suggest(
     )
 
 
-# Which price groups a B2B account may put in a catalogue for its own customers:
-# the groups below it, and retail — never a group above it, whose buying price
-# it has no business seeing. A kafe sends its own price and retail.
+# Which price groups a B2B account may put in a catalogue: its own (shown to it
+# as "Alış Fiyatınız") and every dearer group up to retail — never a cheaper
+# group, whose buying price it has no business seeing (a Toptan account gets
+# no Bayi price, a Kafe account neither Toptan nor Bayi). Cheapest first.
+PRICE_LIST_ORDER: tuple[SegmentType, ...] = (
+    SegmentType.DEALER, SegmentType.WHOLESALE, SegmentType.CAFE, SegmentType.RETAIL,
+)
 PRICE_LIST_GROUPS: dict[SegmentType, frozenset[SegmentType]] = {
-    SegmentType.DEALER: frozenset({SegmentType.WHOLESALE, SegmentType.CAFE, SegmentType.RETAIL}),
-    SegmentType.WHOLESALE: frozenset({SegmentType.CAFE, SegmentType.RETAIL}),
-    SegmentType.CAFE: frozenset({SegmentType.CAFE, SegmentType.RETAIL}),
+    own: frozenset(PRICE_LIST_ORDER[PRICE_LIST_ORDER.index(own):])
+    for own in (SegmentType.DEALER, SegmentType.WHOLESALE, SegmentType.CAFE)
 }
 
 

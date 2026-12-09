@@ -2,9 +2,10 @@
 and POST /admin/pricing/custom-catalog (an admin's, from the storefront).
 
 Covers:
-- Which groups each account may put in a catalogue: Bayi → Toptan/Kafe/Perakende,
-  Toptan → Kafe/Perakende, Kafe → Kafe/Perakende; never its own buying price
-  above that, and nothing at all for retail or anonymous callers
+- Which groups each account may put in a catalogue: its own ("Alış Fiyatınız")
+  and every dearer one — Bayi → Bayi/Toptan/Kafe/Perakende, Toptan →
+  Toptan/Kafe/Perakende, Kafe → Kafe/Perakende; never a cheaper group's price,
+  whatever the request asks, and nothing at all for retail or anonymous callers
 - Screen order kept, unpublished products left out, missing prices omitted
 - Both VAT sides returned, in TRY
 - A business group priced in USD/EUR comes as entered; retail always in TRY
@@ -67,12 +68,12 @@ async def _product(db: AsyncSession, segments, *, published=True, prices=PRICES,
 @pytest.mark.parametrize(
     ("own", "allowed", "refused"),
     [
-        (SegmentType.DEALER, ["WHOLESALE", "CAFE", "RETAIL"], ["DEALER"]),
-        (SegmentType.WHOLESALE, ["CAFE", "RETAIL"], ["WHOLESALE", "DEALER"]),
+        (SegmentType.DEALER, ["DEALER", "WHOLESALE", "CAFE", "RETAIL"], []),
+        (SegmentType.WHOLESALE, ["WHOLESALE", "CAFE", "RETAIL"], ["DEALER"]),
         (SegmentType.CAFE, ["CAFE", "RETAIL"], ["WHOLESALE", "DEALER"]),
     ],
 )
-async def test_each_account_gets_only_the_groups_below_it(
+async def test_each_account_gets_its_own_group_and_the_dearer_ones_only(
     client: AsyncClient, db_session: AsyncSession, segments, own, allowed, refused
 ):
     user = await _account(db_session, segments, own)
@@ -81,9 +82,58 @@ async def test_each_account_gets_only_the_groups_below_it(
     ok = await client.post(URL, headers=h, json={"product_ids": [str(product.id)], "groups": allowed})
     assert ok.status_code == 200, ok.text
     assert sorted(ok.json()[0]["prices"]) == sorted(allowed)
+    # Its own price comes as that group's list price, the dearer ones as theirs.
+    for group in allowed:
+        assert Decimal(ok.json()[0]["prices"][group]["price_incl_tax"]) == PRICES[SegmentType(group)]
+    # Without its own: only the dearer groups, for a catalogue sent on to its customers.
+    dearer = allowed[1:]
+    resale = await client.post(URL, headers=h, json={"product_ids": [str(product.id)], "groups": dearer})
+    assert resale.status_code == 200, resale.text
+    assert sorted(resale.json()[0]["prices"]) == sorted(dearer)
     for group in refused:
         resp = await client.post(URL, headers=h, json={"product_ids": [str(product.id)], "groups": ["RETAIL", group]})
         assert resp.status_code == 403, (group, resp.text)
+
+
+@pytest.mark.parametrize(
+    ("own", "cheaper"),
+    [
+        (SegmentType.WHOLESALE, [["DEALER"], ["WHOLESALE", "DEALER"], ["DEALER", "DEALER"]]),
+        (SegmentType.CAFE, [["WHOLESALE"], ["DEALER"], ["CAFE", "WHOLESALE"], ["RETAIL", "DEALER", "WHOLESALE"]]),
+    ],
+)
+async def test_a_cheaper_groups_price_never_leaks_however_the_request_is_built(
+    client: AsyncClient, db_session: AsyncSession, segments, own, cheaper
+):
+    """The dialog offers only the allowed groups, but a request built by hand
+    is refused whole: no partial answer carrying the cheaper group's figures,
+    and an unknown group name is a validation error, not a way round."""
+    user = await _account(db_session, segments, own)
+    product = await _product(db_session, segments)
+    h = auth_header(user)
+    for groups in cheaper:
+        resp = await client.post(URL, headers=h, json={"product_ids": [str(product.id)], "groups": groups})
+        assert resp.status_code == 403, (groups, resp.text)
+        assert "price_incl_tax" not in resp.text
+    for groups in (["dealer"], ["BAYI"], [None]):
+        resp = await client.post(URL, headers=h, json={"product_ids": [str(product.id)], "groups": groups})
+        assert resp.status_code == 422, (groups, resp.text)
+    # The admin's endpoint is no back door either.
+    resp = await client.post(ADMIN_URL, headers=h, json={"product_ids": [str(product.id)], "segment": "DEALER"})
+    assert resp.status_code == 403, resp.text
+
+
+async def test_the_account_is_judged_by_its_segment_now(
+    client: AsyncClient, db_session: AsyncSession, segments
+):
+    """A Bayi account moved down to Kafe loses the Bayi and Toptan prices at once."""
+    user = await _account(db_session, segments, SegmentType.DEALER)
+    product = await _product(db_session, segments)
+    body = {"product_ids": [str(product.id)], "groups": ["DEALER"]}
+    assert (await client.post(URL, headers=auth_header(user), json=body)).status_code == 200
+    user.segment_id = segments[SegmentType.CAFE].id
+    await db_session.commit()
+    assert (await client.post(URL, headers=auth_header(user), json=body)).status_code == 403
 
 
 async def test_retail_and_anonymous_callers_get_nothing(
