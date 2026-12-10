@@ -61,6 +61,8 @@ OLD_ROOT_ADDRESSES = frozenset({
     # (a slug_redirects row sends /oduman-siseler there), and the new empty Şişeler
     # sub-shelf that had briefly taken it is oduman-nargile-siseleri.
     "oduman-siseler",
+    # 2026-12-10: old addresses Googlebot still asks for, now 301s (lib/legacy/categories.ts).
+    "sarf-ve-tuketim-malzemeleri", "wdhookah", "mrwood", "ath-adalya",
 })
 RESERVED_ROOT_PATHS = STOREFRONT_PAGES | OLD_ROOT_ADDRESSES
 
