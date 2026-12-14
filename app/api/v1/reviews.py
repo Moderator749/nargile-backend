@@ -21,7 +21,7 @@ import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -204,12 +204,14 @@ async def list_reviews(
 async def update_review(
     review_id: int,
     payload: AdminReviewUpdate,
+    background: BackgroundTasks,
     admin: User = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     review = await db.get(ProductReview, review_id)
     if review is None:
         raise HTTPException(status_code=404, detail="Yorum bulunamadı")
+    shown_before = (review.status == APPROVED, review.admin_reply)
     now = datetime.now(timezone.utc)
     if "status" in payload.model_fields_set and payload.status:
         review.status = payload.status
@@ -220,6 +222,11 @@ async def update_review(
         review.admin_reply_at = now if payload.admin_reply else None
     await db.commit()
     await db.refresh(review)
-    # The product's stars, list and markup follow at once.
-    storefront_cache.request_refresh()
+    # The product's stars, list and markup follow at once — not after the
+    # batching quiet time other edits wait for: an approval is rare, and the
+    # admin who made it goes to look at the product page next. A change no
+    # visitor can see (rejecting a pending review) drops nothing.
+    approved = review.status == APPROVED
+    if approved != shown_before[0] or (approved and review.admin_reply != shown_before[1]):
+        background.add_task(storefront_cache.refresh_now)
     return await _admin_read(db, review)

@@ -21,10 +21,15 @@ from tests.conftest import auth_header
 D = Decimal
 
 
+async def _no_refresh() -> None:
+    return None
+
+
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch):
     reviews_api._recent.clear()
     monkeypatch.setattr(storefront_cache, "request_refresh", lambda: None)
+    monkeypatch.setattr(storefront_cache, "refresh_now", _no_refresh)
     yield
     reviews_api._recent.clear()
 
@@ -156,6 +161,38 @@ async def test_only_approved_reviews_show_and_count(
 
     await client.patch(f"/api/v1/admin/reviews/{mine['id']}", headers=admin, json={"status": "rejected"})
     assert (await client.get(f"/api/v1/reviews/product/{product.id}")).json()["count"] == 0
+
+
+async def test_what_a_visitor_sees_drops_the_storefront_cache_at_once(
+    client: AsyncClient, db_session: AsyncSession, segments, customer_user: User, admin_user: User, monkeypatch
+):
+    """Approve, reply to an approved one, un-approve: the product page redraws
+    on its next visit, without the batching wait. Rejecting a review nobody
+    could see drops nothing."""
+    calls: list[int] = []
+
+    async def counted() -> None:
+        calls.append(1)
+
+    monkeypatch.setattr(storefront_cache, "refresh_now", counted)
+    admin, member = auth_header(admin_user), auth_header(customer_user)
+    product = await _product(db_session, segments)
+    await _order(db_session, customer_user, product)
+    await client.post("/api/v1/reviews", headers=member, json=_body(product, rating=5))
+    review_id = (await db_session.scalar(select(ProductReview.id).where(ProductReview.product_id == product.id)))
+    url = f"/api/v1/admin/reviews/{review_id}"
+
+    async def patch(body: dict) -> int:
+        before = len(calls)
+        assert (await client.patch(url, headers=admin, json=body)).status_code == 200
+        return len(calls) - before
+
+    assert await patch({"status": "rejected"}) == 0  # was never shown
+    assert await patch({"status": "approved"}) == 1
+    assert await patch({"status": "approved"}) == 0  # nothing changed
+    assert await patch({"admin_reply": "Teşekkürler!"}) == 1
+    assert await patch({"status": "rejected"}) == 1  # taken off the page
+    assert await patch({"admin_reply": "Not"}) == 0  # on a hidden review
 
 
 @pytest.mark.parametrize("full, shown", [("Ahmet Yılmaz", "Ahmet Y."), ("Ayşe Nur Demir", "Ayşe D."), ("Can", "Can"), ("", "Müşteri"), (None, "Müşteri")])
