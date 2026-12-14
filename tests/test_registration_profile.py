@@ -514,3 +514,30 @@ async def test_consent_box_is_accepted_for_business_and_international_accounts(c
     user = await db_session.get(User, uuid.UUID(created["id"]))
     assert user.marketing_email_consent_at is not None and user.marketing_sms_consent_at is not None
 
+
+
+async def test_approving_with_another_group_grants_that_group_and_closes_the_application(
+    client: AsyncClient, db_session: AsyncSession, admin_user: User
+):
+    """The customer page's yellow box is the only control while an application
+    waits, so its Onayla must do both jobs: decide the application and put the
+    customer on the group chosen there — even one other than the requested."""
+    created = await register(client, business("CAFE"))
+    application = await db_session.scalar(
+        select(B2BApplication).where(B2BApplication.user_id == uuid.UUID(created["id"]))
+    )
+    approved = await client.post(
+        f"/api/v1/admin/b2b-applications/{application.id}/approve",
+        headers=auth_header(admin_user),
+        json={"segment": "WHOLESALE"},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "APPROVED"
+    assert await segment_of(db_session, created["id"]) == SegmentType.WHOLESALE
+
+    again = await client.post(
+        f"/api/v1/admin/b2b-applications/{application.id}/approve",
+        headers=auth_header(admin_user),
+        json={},
+    )
+    assert again.status_code == 409

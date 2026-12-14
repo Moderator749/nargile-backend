@@ -601,6 +601,9 @@ async def approve_b2b_application(
     guard_protected(admin, user)
     code = SegmentType(payload.segment or application.requested_segment)
     segment_id = await db.scalar(select(CustomerSegment.id).where(CustomerSegment.code == code))
+    if segment_id is None:
+        # Never mark it approved while leaving the customer on no price list.
+        raise HTTPException(status_code=500, detail="Segment not configured")
     user.segment_id = segment_id
 
     # The approved company goes on the customer's profile, which is where
