@@ -13,6 +13,8 @@ panel never sees the token, and a panel admin needs no second password.
 - ``PUT  /admin/aroma-kiosk/stock/{flavor}/{branch}``: a branch's three sizes.
 - ``POST /admin/aroma-kiosk/stock/bulk``: many flavours, one branch (one size or all).
 - ``PUT  /admin/aroma-kiosk/prices/{flavor}/{size}``: one size's price (₺), one branch or both.
+- ``POST /admin/aroma-kiosk/batch``: the panel's "Değişiklikleri Kaydet" — every drafted
+  stock switch and price in ONE kiosk transaction (all or nothing).
 - ``POST /admin/aroma-kiosk/prices/bulk``: brand pricing — a brand's (or the listed)
   flavours get a 25/50/250 GR price at once; an omitted size is left alone.
 - ``POST /admin/aroma-kiosk/sso-url``: a one-time link into the kiosk's own panel
@@ -166,6 +168,37 @@ async def bulk_price(body: BulkPriceIn) -> Any:
     payload["prices"] = body.prices                 # null = clear that size: keep it
     payload["branch"] = body.branch
     return await _call("POST", "/prices/bulk", payload)
+
+
+# ── Draft save: stock + prices in one kiosk transaction ─────────────────────
+
+Size = Literal[25, 50, 250]
+
+
+class BatchStock(BaseModel):
+    flavor_id: int
+    branch: Branch
+    size: Size
+    in_stock: bool
+
+
+class BatchPrice(BaseModel):
+    flavor_id: int
+    branch: Branch
+    size: Size
+    price: float | None = Field(default=None, ge=0, le=PRICE_MAX)
+
+
+class BatchIn(BaseModel):
+    stock: list[BatchStock] = Field(default_factory=list, max_length=5000)
+    prices: list[BatchPrice] = Field(default_factory=list, max_length=5000)
+
+
+@router.post("/batch")
+async def save_batch(body: BatchIn) -> Any:
+    if not body.stock and not body.prices:
+        raise HTTPException(status_code=422, detail="Kaydedilecek değişiklik yok.")
+    return await _call("POST", "/batch", body.model_dump())
 
 
 # ── SSO into the kiosk's own panel ───────────────────────────────────────────

@@ -48,6 +48,11 @@ def kiosk(monkeypatch):
         if path.startswith("/api/admin/prices/") and request.method == "PUT":
             parts = path.split("/")[4:]
             return httpx.Response(200, json={"flavor_id": int(parts[0]), "size": int(parts[1]), **json.loads(request.content)})
+        if path == "/api/admin/batch":
+            body = json.loads(request.content)
+            if any(x["flavor_id"] == 404 for x in body["stock"] + body["prices"]):
+                return httpx.Response(422, json={"detail": {"error": "unknown_flavor", "flavor_ids": [404]}})
+            return httpx.Response(200, json={"stock": len(body["stock"]), "prices": len(body["prices"]), "flavors": {}})
         if path == "/api/admin/prices/bulk":
             return httpx.Response(200, json={"updated": 63, **json.loads(request.content)})
         if path == "/api/admin/stock/bulk":
@@ -203,3 +208,35 @@ async def test_price_validation_before_the_kiosk(client: AsyncClient, admin_user
     assert (await client.post(f"{URL}/prices/bulk", json={"brand_id": 1, "prices": {"30": 1}}, headers=h)).status_code == 422
     assert (await client.post(f"{URL}/prices/bulk", json={"brand_id": 1, "prices": {"25": 2_000_000}}, headers=h)).status_code == 422
     assert kiosk == []
+
+
+# ── draft save (batch) ───────────────────────────────────────────────────────
+
+async def test_batch_is_admin_only(client: AsyncClient, customer_user: User, kiosk):
+    body = {"stock": [{"flavor_id": 7, "branch": "esenyurt", "size": 25, "in_stock": False}]}
+    assert (await client.post(f"{URL}/batch", json=body, headers=auth_header(customer_user))).status_code == 403
+    assert kiosk == []
+
+
+async def test_batch_is_proxied_in_one_call(client: AsyncClient, admin_user: User, kiosk):
+    body = {"stock": [{"flavor_id": 7, "branch": "esenyurt", "size": 250, "in_stock": False}],
+            "prices": [{"flavor_id": 7, "branch": "bahcelievler", "size": 25, "price": 122.5},
+                       {"flavor_id": 8, "branch": "esenyurt", "size": 50, "price": None}]}
+    r = await client.post(f"{URL}/batch", json=body, headers=auth_header(admin_user))
+    assert r.status_code == 200, r.text
+    assert r.json()["stock"] == 1 and r.json()["prices"] == 2
+    assert len(kiosk) == 1 and kiosk[0].url.path == "/api/admin/batch"
+    assert json.loads(kiosk[0].content) == body
+
+
+async def test_batch_validation_and_kiosk_refusal(client: AsyncClient, admin_user: User, kiosk):
+    h = auth_header(admin_user)
+    assert (await client.post(f"{URL}/batch", json={}, headers=h)).status_code == 422
+    bad_size = {"stock": [{"flavor_id": 7, "branch": "esenyurt", "size": 30, "in_stock": True}]}
+    assert (await client.post(f"{URL}/batch", json=bad_size, headers=h)).status_code == 422
+    neg = {"prices": [{"flavor_id": 7, "branch": "esenyurt", "size": 25, "price": -1}]}
+    assert (await client.post(f"{URL}/batch", json=neg, headers=h)).status_code == 422
+    assert kiosk == []
+    unknown = {"prices": [{"flavor_id": 404, "branch": "esenyurt", "size": 25, "price": 5}]}
+    r = await client.post(f"{URL}/batch", json=unknown, headers=h)
+    assert r.status_code == 422
