@@ -281,7 +281,8 @@ async def test_batch_carries_tiers_and_rules(client: AsyncClient, admin_user: Us
     sent = json.loads(kiosk[-1].content)
     assert sent["tiers"] == body["tiers"] and sent["stock"] == [] and sent["prices"] == []
     assert sent["rules"][0]["rule"] == {"cost": "57.5", "vat_mode": "INCL", "vat_rate": 20,
-                                        "wholesale_pct": "12.5", "cafe_pct": "8", "retail_pct": "25"}
+                                        "wholesale_pct": "12.5", "cafe_pct": "8", "retail_pct": "25",
+                                        "wholesale_price": None, "cafe_price": None, "retail_price": None}
     assert sent["rules"][1] == {"brand_id": 2, "size": 50, "rule": None}
 
 
@@ -298,3 +299,18 @@ async def test_tiers_and_rules_validated_before_the_kiosk(client: AsyncClient, a
     for b in bad:
         assert (await client.post(f"{URL}/batch", json=b, headers=h)).status_code == 422, b
     assert kiosk == []
+
+
+
+async def test_rule_manual_final_prices_pass_through_and_are_validated(client: AsyncClient, admin_user: User, kiosk):
+    h = auth_header(admin_user)
+    rule = {"cost": "100", "wholesale_pct": "10", "cafe_pct": "10", "retail_pct": "20", "cafe_price": "125", "retail_price": "135"}
+    r = await client.post(f"{URL}/batch", json={"rules": [{"brand_id": 1, "size": 25, "rule": rule}]}, headers=h)
+    assert r.status_code == 200, r.text
+    sent = json.loads(kiosk[-1].content)["rules"][0]["rule"]
+    assert sent["cafe_price"] == "125" and sent["retail_price"] == "135" and sent["wholesale_price"] is None
+    calls = len(kiosk)
+    for bad in ({"cafe_price": "0"}, {"retail_price": "-1"}, {"wholesale_price": "1.234"}):
+        r = await client.post(f"{URL}/batch", json={"rules": [{"brand_id": 1, "size": 25, "rule": {**rule, **bad}}]}, headers=h)
+        assert r.status_code == 422, bad
+    assert len(kiosk) == calls

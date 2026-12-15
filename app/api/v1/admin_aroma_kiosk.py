@@ -242,6 +242,10 @@ class TobaccoRule(BaseModel):
     wholesale_pct: Decimal = Field(default=Decimal(0), gt=-100, le=10000, decimal_places=2)
     cafe_pct: Decimal = Field(default=Decimal(0), gt=-100, le=10000, decimal_places=2)
     retail_pct: Decimal = Field(default=Decimal(0), gt=-100, le=10000, decimal_places=2)
+    # A hand-typed final price for a tier (VAT included); None = the calculated one. Never feeds the chain.
+    wholesale_price: Decimal | None = Field(default=None, gt=0, le=PRICE_MAX, decimal_places=2)
+    cafe_price: Decimal | None = Field(default=None, gt=0, le=PRICE_MAX, decimal_places=2)
+    retail_price: Decimal | None = Field(default=None, gt=0, le=PRICE_MAX, decimal_places=2)
 
 
 class BatchRule(BaseModel):
