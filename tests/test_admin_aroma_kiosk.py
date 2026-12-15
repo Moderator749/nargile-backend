@@ -45,6 +45,11 @@ def kiosk(monkeypatch):
             body = json.loads(request.content)
             return httpx.Response(200, json={"flavor_id": int(parts[0]), "branch": parts[1],
                                              "size": int(parts[2]) if len(parts) > 2 else None, **body})
+        if path.startswith("/api/admin/prices/") and request.method == "PUT":
+            parts = path.split("/")[4:]
+            return httpx.Response(200, json={"flavor_id": int(parts[0]), "size": int(parts[1]), **json.loads(request.content)})
+        if path == "/api/admin/prices/bulk":
+            return httpx.Response(200, json={"updated": 63, **json.loads(request.content)})
         if path == "/api/admin/stock/bulk":
             return httpx.Response(200, json={"updated": 3, **json.loads(request.content)})
         return httpx.Response(404, json={"detail": "Not Found"})
@@ -159,3 +164,42 @@ async def test_sso_url_is_signed_short_lived_and_unique(client: AsyncClient, adm
 def test_sso_signature_matches_the_kiosk_spec():
     """A fixed vector: the kiosk's tests pin the same value, so both sides agree."""
     assert admin_aroma_kiosk.sso_signature("k" * 40, "a@b.c", 1700000000, "nonce-1234567890ab") == SSO_VECTOR
+
+
+# ── prices ───────────────────────────────────────────────────────────────────
+
+async def test_prices_are_admin_only(client: AsyncClient, customer_user: User, kiosk):
+    r = await client.put(f"{URL}/prices/7/25", json={"price": 120}, headers=auth_header(customer_user))
+    assert r.status_code == 403
+    r = await client.post(f"{URL}/prices/bulk", json={"brand_id": 1, "prices": {"25": 120}}, headers=auth_header(customer_user))
+    assert r.status_code == 403
+    assert kiosk == []
+
+
+async def test_single_price_is_proxied(client: AsyncClient, admin_user: User, kiosk):
+    r = await client.put(f"{URL}/prices/7/250", json={"price": 1250.5, "branch": "esenyurt"}, headers=auth_header(admin_user))
+    assert r.status_code == 200, r.text
+    sent = kiosk[-1]
+    assert sent.method == "PUT" and sent.url.path == "/api/admin/prices/7/250"
+    assert sent.headers["authorization"] == f"Bearer {TOKEN}"
+    assert json.loads(sent.content) == {"price": 1250.5, "branch": "esenyurt"}
+    r = await client.put(f"{URL}/prices/7/25", json={"price": None}, headers=auth_header(admin_user))
+    assert json.loads(kiosk[-1].content) == {"price": None, "branch": None}       # both branches, clear
+
+
+async def test_brand_pricing_is_proxied_with_nulls_kept(client: AsyncClient, admin_user: User, kiosk):
+    r = await client.post(f"{URL}/prices/bulk", json={"brand_id": 1, "prices": {"25": 120, "250": None}},
+                          headers=auth_header(admin_user))
+    assert r.status_code == 200 and r.json()["updated"] == 63
+    assert json.loads(kiosk[-1].content) == {"brand_id": 1, "branch": None, "prices": {"25": 120, "250": None}}
+
+
+async def test_price_validation_before_the_kiosk(client: AsyncClient, admin_user: User, kiosk):
+    h = auth_header(admin_user)
+    assert (await client.put(f"{URL}/prices/7/30", json={"price": 1}, headers=h)).status_code == 422
+    assert (await client.put(f"{URL}/prices/7/25", json={"price": -1}, headers=h)).status_code == 422
+    assert (await client.post(f"{URL}/prices/bulk", json={"brand_id": 1, "prices": {}}, headers=h)).status_code == 422
+    assert (await client.post(f"{URL}/prices/bulk", json={"prices": {"25": 1}}, headers=h)).status_code == 422
+    assert (await client.post(f"{URL}/prices/bulk", json={"brand_id": 1, "prices": {"30": 1}}, headers=h)).status_code == 422
+    assert (await client.post(f"{URL}/prices/bulk", json={"brand_id": 1, "prices": {"25": 2_000_000}}, headers=h)).status_code == 422
+    assert kiosk == []

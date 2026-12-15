@@ -12,6 +12,9 @@ panel never sees the token, and a panel admin needs no second password.
 - ``PUT  /admin/aroma-kiosk/stock/{flavor}/{branch}/{size}``: one switch.
 - ``PUT  /admin/aroma-kiosk/stock/{flavor}/{branch}``: a branch's three sizes.
 - ``POST /admin/aroma-kiosk/stock/bulk``: many flavours, one branch (one size or all).
+- ``PUT  /admin/aroma-kiosk/prices/{flavor}/{size}``: one size's price (₺), one branch or both.
+- ``POST /admin/aroma-kiosk/prices/bulk``: brand pricing — a brand's (or the listed)
+  flavours get a 25/50/250 GR price at once; an omitted size is left alone.
 - ``POST /admin/aroma-kiosk/sso-url``: a one-time link into the kiosk's own panel
   (/yonetim) with no second password. Signed with a key derived from
   ``AROMA_KIOSK_TOKEN`` (HMAC-SHA256 over ``v1\\n<user>\\n<ts>\\n<nonce>``); the
@@ -127,6 +130,42 @@ async def bulk(body: BulkIn) -> Any:
     if body.brand_id is None and body.flavor_ids is None:
         raise HTTPException(status_code=422, detail="brand_id ya da flavor_ids gerekli.")
     return await _call("POST", "/stock/bulk", body.model_dump(exclude_none=True))
+
+
+# ── Prices (₺ per branch × size; the kiosk stores kuruş) ─────────────────────
+
+PRICE_MAX = 1_000_000
+
+
+class PriceIn(BaseModel):
+    price: float | None = Field(default=None, ge=0, le=PRICE_MAX)   # None / 0 = no price ("—")
+    branch: Branch | None = None                                     # None = both branches
+
+
+@router.put("/prices/{flavor_id}/{size}")
+async def set_price(flavor_id: int, size: int, body: PriceIn) -> Any:
+    _check_size(size)
+    return await _call("PUT", f"/prices/{flavor_id}/{size}", body.model_dump())
+
+
+class BulkPriceIn(BaseModel):
+    prices: dict[Literal["25", "50", "250"], float | None] = Field(min_length=1)
+    branch: Branch | None = None
+    brand_id: int | None = None
+    flavor_ids: list[int] | None = Field(default=None, max_length=2000)
+
+
+@router.post("/prices/bulk")
+async def bulk_price(body: BulkPriceIn) -> Any:
+    for p in body.prices.values():
+        if p is not None and not (0 <= p <= PRICE_MAX):
+            raise HTTPException(status_code=422, detail="Fiyat 0 ile 1.000.000 ₺ arasında olmalı.")
+    if body.brand_id is None and body.flavor_ids is None:
+        raise HTTPException(status_code=422, detail="brand_id ya da flavor_ids gerekli.")
+    payload = body.model_dump(exclude_none=True)
+    payload["prices"] = body.prices                 # null = clear that size: keep it
+    payload["branch"] = body.branch
+    return await _call("POST", "/prices/bulk", payload)
 
 
 # ── SSO into the kiosk's own panel ───────────────────────────────────────────
