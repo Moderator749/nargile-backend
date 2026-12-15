@@ -12,9 +12,18 @@ panel never sees the token, and a panel admin needs no second password.
 - ``PUT  /admin/aroma-kiosk/stock/{flavor}/{branch}/{size}``: one switch.
 - ``PUT  /admin/aroma-kiosk/stock/{flavor}/{branch}``: a branch's three sizes.
 - ``POST /admin/aroma-kiosk/stock/bulk``: many flavours, one branch (one size or all).
+- ``POST /admin/aroma-kiosk/sso-url``: a one-time link into the kiosk's own panel
+  (/yonetim) with no second password. Signed with a key derived from
+  ``AROMA_KIOSK_TOKEN`` (HMAC-SHA256 over ``v1\\n<user>\\n<ts>\\n<nonce>``); the
+  kiosk accepts it for 60 seconds and only once (the nonce is recorded).
 """
 
+import hashlib
+import hmac
+import secrets
+import time
 from typing import Any, Literal
+from urllib.parse import urlencode
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
@@ -22,6 +31,7 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import get_current_admin_user
 from app.core.config import settings
+from app.models.user import User
 
 router = APIRouter(
     prefix="/admin/aroma-kiosk",
@@ -117,3 +127,33 @@ async def bulk(body: BulkIn) -> Any:
     if body.brand_id is None and body.flavor_ids is None:
         raise HTTPException(status_code=422, detail="brand_id ya da flavor_ids gerekli.")
     return await _call("POST", "/stock/bulk", body.model_dump(exclude_none=True))
+
+
+# ── SSO into the kiosk's own panel ───────────────────────────────────────────
+
+SSO_PURPOSE = b"aroma-kiosk-sso-v1"
+
+
+def sso_signature(token: str, user: str, ts: int, nonce: str) -> str:
+    """The kiosk computes the same: a purpose-bound key, so the service token
+    itself never signs anything a browser carries."""
+    key = hmac.new(token.encode(), SSO_PURPOSE, hashlib.sha256).digest()
+    return hmac.new(key, f"v1\n{user}\n{ts}\n{nonce}".encode(), hashlib.sha256).hexdigest()
+
+
+class SsoUrl(BaseModel):
+    url: str
+    expires_in: int
+
+
+@router.post("/sso-url", response_model=SsoUrl)
+async def sso_url(me: User = Depends(get_current_admin_user)) -> SsoUrl:
+    if not _configured():
+        raise HTTPException(status_code=503, detail="Aroma Kiosk entegrasyonu kapalı (AROMA_KIOSK_URL / AROMA_KIOSK_TOKEN).")
+    user = (me.email or "").strip().lower()[:120]
+    ts = int(time.time())
+    nonce = secrets.token_urlsafe(18)
+    sig = sso_signature(settings.AROMA_KIOSK_TOKEN, user, ts, nonce)
+    base = settings.AROMA_KIOSK_PANEL_URL.rstrip("/")
+    query = urlencode({"u": user, "ts": ts, "n": nonce, "sig": sig})
+    return SsoUrl(url=f"{base}/sso?{query}", expires_in=60)

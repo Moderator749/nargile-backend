@@ -13,6 +13,7 @@ from tests.conftest import auth_header
 
 URL = "/api/v1/admin/aroma-kiosk"
 TOKEN = "kiosk-service-token-" + "x" * 30
+SSO_VECTOR = "f4ba2c051286c5e14cde50d824e1c6dfe964c85b5e4afbbfe3eff00a3d0fdd88"
 
 CATALOG = {
     "branches": [{"slug": "bahcelievler", "name": "Bahçelievler", "code": "BHS"},
@@ -117,3 +118,44 @@ async def test_kiosk_errors_are_mapped(client: AsyncClient, admin_user: User, ki
     monkeypatch.setattr(admin_aroma_kiosk, "transport", httpx.MockTransport(down))
     r = await client.get(f"{URL}/catalog", headers=h)
     assert r.status_code == 503 and "ulaşılamadı" in r.json()["detail"]
+
+
+# ── SSO link into the kiosk's own panel ──────────────────────────────────────
+
+async def test_sso_url_is_admin_only(client: AsyncClient, customer_user: User, kiosk):
+    assert (await client.post(f"{URL}/sso-url")).status_code in (401, 403)
+    assert (await client.post(f"{URL}/sso-url", headers=auth_header(customer_user))).status_code == 403
+
+
+async def test_sso_url_needs_the_integration(client: AsyncClient, admin_user: User, monkeypatch):
+    monkeypatch.setattr(settings, "AROMA_KIOSK_TOKEN", None)
+    assert (await client.post(f"{URL}/sso-url", headers=auth_header(admin_user))).status_code == 503
+
+
+async def test_sso_url_is_signed_short_lived_and_unique(client: AsyncClient, admin_user: User, kiosk):
+    import time
+    from urllib.parse import parse_qs, urlsplit
+
+    r1 = await client.post(f"{URL}/sso-url", headers=auth_header(admin_user))
+    r2 = await client.post(f"{URL}/sso-url", headers=auth_header(admin_user))
+    assert r1.status_code == 200, r1.text
+    body = r1.json()
+    assert body["expires_in"] == 60
+    parts = urlsplit(body["url"])
+    assert f"{parts.scheme}://{parts.netloc}{parts.path}" == settings.AROMA_KIOSK_PANEL_URL.rstrip("/") + "/sso"
+    q = {k: v[0] for k, v in parse_qs(parts.query).items()}
+    assert q["u"] == admin_user.email.lower()
+    assert abs(int(q["ts"]) - time.time()) < 5
+    assert q["sig"] == admin_aroma_kiosk.sso_signature(TOKEN, q["u"], int(q["ts"]), q["n"])
+    # The token itself is never in the link, and every link has its own nonce.
+    assert TOKEN not in body["url"]
+    q2 = parse_qs(urlsplit(r2.json()["url"]).query)
+    assert q2["n"][0] != q["n"]
+    # Tampering with any field breaks the signature.
+    assert q["sig"] != admin_aroma_kiosk.sso_signature(TOKEN, "other@example.com", int(q["ts"]), q["n"])
+    assert q["sig"] != admin_aroma_kiosk.sso_signature(TOKEN, q["u"], int(q["ts"]) + 1, q["n"])
+
+
+def test_sso_signature_matches_the_kiosk_spec():
+    """A fixed vector: the kiosk's tests pin the same value, so both sides agree."""
+    assert admin_aroma_kiosk.sso_signature("k" * 40, "a@b.c", 1700000000, "nonce-1234567890ab") == SSO_VECTOR
