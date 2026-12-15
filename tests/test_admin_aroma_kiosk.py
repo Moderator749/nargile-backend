@@ -48,6 +48,12 @@ def kiosk(monkeypatch):
         if path.startswith("/api/admin/prices/") and request.method == "PUT":
             parts = path.split("/")[4:]
             return httpx.Response(200, json={"flavor_id": int(parts[0]), "size": int(parts[1]), **json.loads(request.content)})
+        if path.startswith("/media/brands/"):
+            if path.endswith("adalya.png"):
+                return httpx.Response(200, content=b"\x89PNGfake", headers={"content-type": "image/png"})
+            if path.endswith("page.svg"):
+                return httpx.Response(200, content=b"<html>", headers={"content-type": "text/html"})
+            return httpx.Response(404)
         if path == "/api/admin/batch":
             body = json.loads(request.content)
             if any(x["flavor_id"] == 404 for x in body["stock"] + body["prices"]):
@@ -240,3 +246,24 @@ async def test_batch_validation_and_kiosk_refusal(client: AsyncClient, admin_use
     unknown = {"prices": [{"flavor_id": 404, "branch": "esenyurt", "size": 25, "price": 5}]}
     r = await client.post(f"{URL}/batch", json=unknown, headers=h)
     assert r.status_code == 422
+
+
+# ── brand logos ──────────────────────────────────────────────────────────────
+
+async def test_brand_logo_is_admin_only_and_proxied(client: AsyncClient, admin_user: User, customer_user: User, kiosk):
+    assert (await client.get(f"{URL}/brand-logo/adalya.png", headers=auth_header(customer_user))).status_code == 403
+    assert kiosk == []
+    r = await client.get(f"{URL}/brand-logo/adalya.png", headers=auth_header(admin_user))
+    assert r.status_code == 200 and r.content == b"\x89PNGfake" and r.headers["content-type"] == "image/png"
+    assert "sandbox" in r.headers["content-security-policy"]
+    assert kiosk[-1].url.path == "/media/brands/adalya.png"
+    assert kiosk[-1].headers["authorization"] == f"Bearer {TOKEN}"
+
+
+async def test_brand_logo_refuses_odd_names_and_non_images(client: AsyncClient, admin_user: User, kiosk):
+    h = auth_header(admin_user)
+    for bad in ("..%2Fsecret.png", "x.exe", ".hidden.png", "a/b.png"):
+        assert (await client.get(f"{URL}/brand-logo/{bad}", headers=h)).status_code == 404
+    assert kiosk == []
+    assert (await client.get(f"{URL}/brand-logo/missing.png", headers=h)).status_code == 404
+    assert (await client.get(f"{URL}/brand-logo/page.svg", headers=h)).status_code == 404     # not an image type

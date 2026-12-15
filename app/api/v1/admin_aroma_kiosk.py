@@ -13,6 +13,8 @@ panel never sees the token, and a panel admin needs no second password.
 - ``PUT  /admin/aroma-kiosk/stock/{flavor}/{branch}``: a branch's three sizes.
 - ``POST /admin/aroma-kiosk/stock/bulk``: many flavours, one branch (one size or all).
 - ``PUT  /admin/aroma-kiosk/prices/{flavor}/{size}``: one size's price (₺), one branch or both.
+- ``GET  /admin/aroma-kiosk/brand-logo/{name}``: a brand's logo for the admin's price
+  catalogue (the kiosk shows logos to its own devices and admins only).
 - ``POST /admin/aroma-kiosk/batch``: the panel's "Değişiklikleri Kaydet" — every drafted
   stock switch and price in ONE kiosk transaction (all or nothing).
 - ``POST /admin/aroma-kiosk/prices/bulk``: brand pricing — a brand's (or the listed)
@@ -31,7 +33,9 @@ from typing import Any, Literal
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+import re
+
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from app.api.deps import get_current_admin_user
@@ -168,6 +172,36 @@ async def bulk_price(body: BulkPriceIn) -> Any:
     payload["prices"] = body.prices                 # null = clear that size: keep it
     payload["branch"] = body.branch
     return await _call("POST", "/prices/bulk", payload)
+
+
+# ── Brand logos for the price catalogue ─────────────────────────────────────
+
+LOGO_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(png|jpe?g|webp|svg)$")
+
+
+@router.get("/brand-logo/{name}")
+async def brand_logo(name: str) -> Response:
+    """The kiosk's /media/brands/<name>, fetched with the service token (loopback). The
+    browser reads it as a blob through the admin's own session, never from the kiosk."""
+    if not LOGO_NAME.match(name) or ".." in name:
+        raise HTTPException(status_code=404, detail="Logo bulunamadı.")
+    if not _configured():
+        raise HTTPException(status_code=503, detail="Aroma Kiosk entegrasyonu kapalı (AROMA_KIOSK_URL / AROMA_KIOSK_TOKEN).")
+    try:
+        async with httpx.AsyncClient(transport=transport, timeout=TIMEOUT) as client:
+            r = await client.get(f"{settings.AROMA_KIOSK_URL.rstrip('/')}/media/brands/{name}",
+                                 headers={"Authorization": f"Bearer {settings.AROMA_KIOSK_TOKEN}"})
+    except httpx.HTTPError:
+        raise HTTPException(status_code=503, detail="Aroma Kiosk servisine ulaşılamadı.")
+    if r.status_code != 200:
+        raise HTTPException(status_code=404, detail="Logo bulunamadı.")
+    media = r.headers.get("content-type", "application/octet-stream").split(";")[0]
+    if not media.startswith("image/"):
+        raise HTTPException(status_code=404, detail="Logo bulunamadı.")
+    # An SVG is served as an attachment-free image with no script: CSP keeps it inert in a tab.
+    return Response(content=r.content, media_type=media,
+                    headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff",
+                             "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"})
 
 
 # ── Draft save: stock + prices in one kiosk transaction ─────────────────────
