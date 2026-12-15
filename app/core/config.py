@@ -119,6 +119,13 @@ class Settings(BaseSettings):
     # (/integrations/price-intel/catalog) leaves their products out — they are
     # priced by the shop, not by the market. SULTANCOCO is Sultan's coal.
     PRICE_INTEL_EXCLUDED_BRAND_SLUGS: list[str] = ["sultan", "legend", "sultancoco"]
+    # Aroma Kiosk (menu.sultannargile.com, a separate service on the same VDS):
+    # the admin's "Aroma Kiosk" tab manages its branch × size stock through
+    # /admin/aroma-kiosk, which calls the kiosk's admin API on the loopback with
+    # this shared token. Unset: the tab says the integration is off.
+    AROMA_KIOSK_URL: str | None = None  # e.g. http://127.0.0.1:8130
+    AROMA_KIOSK_TOKEN: str | None = None
+    AROMA_KIOSK_PANEL_URL: str = "https://menu.sultannargile.com/yonetim"
     # Appended to every campaign SMS: the opt-out the ETK/İYS rules require,
     # e.g. "Ret icin RET yazip 3XXX'e gonderin. B001". Blank: nothing added.
     SMS_OPT_OUT_TEXT: str = ""

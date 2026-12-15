@@ -1,0 +1,119 @@
+"""Aroma Kiosk tab: the in-store tablet menu's branch × size stock, from the panel.
+
+The kiosk (menu.sultannargile.com) is its own service on the same server with its
+own SQLite database. This router is a thin, admin-only proxy to its admin API:
+it calls ``AROMA_KIOSK_URL`` (the loopback) with ``Authorization: Bearer
+AROMA_KIOSK_TOKEN``; the kiosk accepts that token from the loopback only. The
+panel never sees the token, and a panel admin needs no second password.
+
+- ``GET  /admin/aroma-kiosk/status``: is the integration configured, and where the
+  kiosk's own panel is.
+- ``GET  /admin/aroma-kiosk/catalog``: brands, flavours and their Var/Yok grid.
+- ``PUT  /admin/aroma-kiosk/stock/{flavor}/{branch}/{size}``: one switch.
+- ``PUT  /admin/aroma-kiosk/stock/{flavor}/{branch}``: a branch's three sizes.
+- ``POST /admin/aroma-kiosk/stock/bulk``: many flavours, one branch (one size or all).
+"""
+
+from typing import Any, Literal
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from app.api.deps import get_current_admin_user
+from app.core.config import settings
+
+router = APIRouter(
+    prefix="/admin/aroma-kiosk",
+    tags=["admin-aroma-kiosk"],
+    dependencies=[Depends(get_current_admin_user)],
+)
+
+Branch = Literal["bahcelievler", "esenyurt"]
+SIZES = (25, 50, 250)
+TIMEOUT = httpx.Timeout(10.0, connect=3.0)
+
+#: Tests swap this for an ``httpx.MockTransport``.
+transport: httpx.AsyncBaseTransport | None = None
+
+
+def _configured() -> bool:
+    return bool(settings.AROMA_KIOSK_URL and settings.AROMA_KIOSK_TOKEN)
+
+
+async def _call(method: str, path: str, json: Any = None) -> Any:
+    if not _configured():
+        raise HTTPException(status_code=503, detail="Aroma Kiosk entegrasyonu kapalı (AROMA_KIOSK_URL / AROMA_KIOSK_TOKEN).")
+    base = settings.AROMA_KIOSK_URL.rstrip("/")
+    try:
+        async with httpx.AsyncClient(transport=transport, timeout=TIMEOUT) as client:
+            r = await client.request(
+                method, f"{base}/api/admin{path}", json=json,
+                headers={"Authorization": f"Bearer {settings.AROMA_KIOSK_TOKEN}"},
+            )
+    except httpx.HTTPError:
+        raise HTTPException(status_code=503, detail="Aroma Kiosk servisine ulaşılamadı.")
+    if r.status_code == 401:
+        # The token is ours, not the admin's: never let it look like the admin's session ended.
+        raise HTTPException(status_code=502, detail="Aroma Kiosk anahtarı kabul edilmedi (AROMA_KIOSK_TOKEN).")
+    if r.status_code >= 500:
+        raise HTTPException(status_code=502, detail="Aroma Kiosk servisi hata verdi.")
+    if r.status_code >= 400:
+        try:
+            detail = r.json().get("detail", r.text)
+        except ValueError:
+            detail = r.text
+        raise HTTPException(status_code=r.status_code, detail=detail)
+    return r.json()
+
+
+class KioskStatus(BaseModel):
+    configured: bool
+    panel_url: str
+
+
+@router.get("/status", response_model=KioskStatus)
+async def status() -> KioskStatus:
+    return KioskStatus(configured=_configured(), panel_url=settings.AROMA_KIOSK_PANEL_URL)
+
+
+@router.get("/catalog")
+async def catalog() -> Any:
+    return await _call("GET", "/catalog")
+
+
+class StockIn(BaseModel):
+    in_stock: bool
+
+
+def _check_size(size: int) -> None:
+    if size not in SIZES:
+        raise HTTPException(status_code=422, detail="Gramaj 25, 50 ya da 250 olmalı.")
+
+
+@router.put("/stock/{flavor_id}/{branch}/{size}")
+async def set_size(flavor_id: int, branch: Branch, size: int, body: StockIn) -> Any:
+    _check_size(size)
+    return await _call("PUT", f"/stock/{flavor_id}/{branch}/{size}", {"in_stock": body.in_stock})
+
+
+@router.put("/stock/{flavor_id}/{branch}")
+async def set_branch(flavor_id: int, branch: Branch, body: StockIn) -> Any:
+    return await _call("PUT", f"/stock/{flavor_id}/{branch}", {"in_stock": body.in_stock})
+
+
+class BulkIn(BaseModel):
+    branch: Branch
+    in_stock: bool
+    size: int | None = None
+    brand_id: int | None = None
+    flavor_ids: list[int] | None = Field(default=None, max_length=2000)
+
+
+@router.post("/stock/bulk")
+async def bulk(body: BulkIn) -> Any:
+    if body.size is not None:
+        _check_size(body.size)
+    if body.brand_id is None and body.flavor_ids is None:
+        raise HTTPException(status_code=422, detail="brand_id ya da flavor_ids gerekli.")
+    return await _call("POST", "/stock/bulk", body.model_dump(exclude_none=True))
