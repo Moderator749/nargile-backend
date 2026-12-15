@@ -34,6 +34,7 @@ from urllib.parse import urlencode
 
 import httpx
 import re
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
@@ -223,16 +224,44 @@ class BatchPrice(BaseModel):
     price: float | None = Field(default=None, ge=0, le=PRICE_MAX)
 
 
+class BatchTier(BaseModel):
+    """Toptan / Kafe price (VAT included, the same at both branches). Perakende is the branch price."""
+
+    flavor_id: int
+    tier: Literal["WHOLESALE", "CAFE"]
+    size: Size
+    price: float | None = Field(default=None, ge=0, le=PRICE_MAX)
+
+
+class TobaccoRule(BaseModel):
+    """A "Tütün Fiyat Cetveli" row: the pricing worksheet's chain (cost → +Toptan% → +Kafe% → +Perakende%)."""
+
+    cost: Decimal = Field(gt=0, le=PRICE_MAX, decimal_places=4)
+    vat_mode: Literal["EXCL", "INCL"] = "EXCL"
+    vat_rate: Literal[0, 1, 10, 20] = 20
+    wholesale_pct: Decimal = Field(default=Decimal(0), gt=-100, le=10000, decimal_places=2)
+    cafe_pct: Decimal = Field(default=Decimal(0), gt=-100, le=10000, decimal_places=2)
+    retail_pct: Decimal = Field(default=Decimal(0), gt=-100, le=10000, decimal_places=2)
+
+
+class BatchRule(BaseModel):
+    brand_id: int
+    size: Size
+    rule: TobaccoRule | None = None        # None = delete the rule
+
+
 class BatchIn(BaseModel):
     stock: list[BatchStock] = Field(default_factory=list, max_length=5000)
     prices: list[BatchPrice] = Field(default_factory=list, max_length=5000)
+    tiers: list[BatchTier] = Field(default_factory=list, max_length=5000)
+    rules: list[BatchRule] = Field(default_factory=list, max_length=200)
 
 
 @router.post("/batch")
 async def save_batch(body: BatchIn) -> Any:
-    if not body.stock and not body.prices:
+    if not (body.stock or body.prices or body.tiers or body.rules):
         raise HTTPException(status_code=422, detail="Kaydedilecek değişiklik yok.")
-    return await _call("POST", "/batch", body.model_dump())
+    return await _call("POST", "/batch", body.model_dump(mode="json"))
 
 
 # ── SSO into the kiosk's own panel ───────────────────────────────────────────

@@ -232,7 +232,7 @@ async def test_batch_is_proxied_in_one_call(client: AsyncClient, admin_user: Use
     assert r.status_code == 200, r.text
     assert r.json()["stock"] == 1 and r.json()["prices"] == 2
     assert len(kiosk) == 1 and kiosk[0].url.path == "/api/admin/batch"
-    assert json.loads(kiosk[0].content) == body
+    assert json.loads(kiosk[0].content) == {**body, "tiers": [], "rules": []}
 
 
 async def test_batch_validation_and_kiosk_refusal(client: AsyncClient, admin_user: User, kiosk):
@@ -267,3 +267,34 @@ async def test_brand_logo_refuses_odd_names_and_non_images(client: AsyncClient, 
     assert kiosk == []
     assert (await client.get(f"{URL}/brand-logo/missing.png", headers=h)).status_code == 404
     assert (await client.get(f"{URL}/brand-logo/page.svg", headers=h)).status_code == 404     # not an image type
+
+
+# ── tiers + tobacco price rules ride the same batch ─────────────────────────
+
+async def test_batch_carries_tiers_and_rules(client: AsyncClient, admin_user: User, kiosk):
+    body = {"tiers": [{"flavor_id": 7, "tier": "CAFE", "size": 25, "price": 145.2}],
+            "rules": [{"brand_id": 1, "size": 25, "rule": {"cost": "57.5", "vat_mode": "INCL", "vat_rate": 20,
+                                                          "wholesale_pct": "12.5", "cafe_pct": "8", "retail_pct": "25"}},
+                      {"brand_id": 2, "size": 50, "rule": None}]}
+    r = await client.post(f"{URL}/batch", json=body, headers=auth_header(admin_user))
+    assert r.status_code == 200, r.text
+    sent = json.loads(kiosk[-1].content)
+    assert sent["tiers"] == body["tiers"] and sent["stock"] == [] and sent["prices"] == []
+    assert sent["rules"][0]["rule"] == {"cost": "57.5", "vat_mode": "INCL", "vat_rate": 20,
+                                        "wholesale_pct": "12.5", "cafe_pct": "8", "retail_pct": "25"}
+    assert sent["rules"][1] == {"brand_id": 2, "size": 50, "rule": None}
+
+
+async def test_tiers_and_rules_validated_before_the_kiosk(client: AsyncClient, admin_user: User, kiosk):
+    h = auth_header(admin_user)
+    bad = [
+        {"tiers": [{"flavor_id": 7, "tier": "RETAIL", "size": 25, "price": 1}]},
+        {"tiers": [{"flavor_id": 7, "tier": "CAFE", "size": 25, "price": -1}]},
+        {"rules": [{"brand_id": 1, "size": 25, "rule": {"cost": "0"}}]},
+        {"rules": [{"brand_id": 1, "size": 25, "rule": {"cost": "10", "vat_rate": 18}}]},
+        {"rules": [{"brand_id": 1, "size": 30, "rule": {"cost": "10"}}]},
+        {"rules": [{"brand_id": 1, "size": 25, "rule": {"cost": "10", "cafe_pct": "-100"}}]},
+    ]
+    for b in bad:
+        assert (await client.post(f"{URL}/batch", json=b, headers=h)).status_code == 422, b
+    assert kiosk == []
