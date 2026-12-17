@@ -393,7 +393,7 @@ class Perks(_Strict):
 
 
 #: "Sizin İçin Seçtiklerimiz" holds at most this many hand-picked products.
-PICKS_MAX = 20
+PICKS_MAX = 30  # two pages of three rows of five on the homepage
 
 
 def _unique_products(ids: list[uuid.UUID]) -> list[uuid.UUID]:

@@ -435,7 +435,7 @@ async def test_the_picked_products_are_kept_in_their_order(client: AsyncClient, 
     the tabbed lists have their own heading, and both sections their switches."""
     import uuid
 
-    ids = [str(uuid.uuid4()) for _ in range(20)]
+    ids = [str(uuid.uuid4()) for _ in range(30)]  # two pages of 3 × 5
     body = {
         "picks": {**PICKS, "products": ids, "tabs_title": " Çok Satanlar & Yeni Gelenler "},
         "order": ["picks", "lules", "tabs", "bento4", "deals"],
@@ -457,12 +457,12 @@ async def test_picks_saved_before_the_products_read_with_none(client: AsyncClien
     assert (picks["products"], picks["tabs_title"]) == ([], "Çok Satanlar & Yeni Gelenler")
 
 
-@pytest.mark.parametrize("products", ["21", "twice", "not-a-uuid"])
+@pytest.mark.parametrize("products", ["31", "twice", "not-a-uuid"])
 async def test_the_picked_products_are_held_to_their_rules(client: AsyncClient, admin_user: User, cleanup, products: str):
     import uuid
 
     one = str(uuid.uuid4())
-    ids = {"21": [str(uuid.uuid4()) for _ in range(21)], "twice": [one, one], "not-a-uuid": ["LL282"]}[products]
+    ids = {"31": [str(uuid.uuid4()) for _ in range(31)], "twice": [one, one], "not-a-uuid": ["LL282"]}[products]
     response = await client.put(
         "/api/v1/admin/home/settings", headers=auth_header(admin_user), json={"picks": {**PICKS, "products": ids}}
     )
