@@ -251,6 +251,10 @@ class AdminOrderListItem(BaseModel):
     # "Şube / Test": placed by a branch's or test account, out of the stock and
     # the reports (Order.exclude_from_stock_and_reports); shown with a badge.
     exclude_from_stock_and_reports: bool = False
+    # The group the order belongs to (Perakende / Kafe / Toptan / Bayi), shown
+    # as a pill on the list: the price list it was charged from, else the
+    # account's group now; no group (a guest, a plain account) is Perakende.
+    customer_segment: SegmentType = SegmentType.RETAIL
     transport_mode: TransportMode | None = None
     agreements_accepted_at: datetime | None = None
     paid_at: datetime | None = None

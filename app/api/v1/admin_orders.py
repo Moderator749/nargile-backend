@@ -9,7 +9,7 @@ from decimal import Decimal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
@@ -28,7 +28,7 @@ from app.models.order import (
     ShippingMethod,
 )
 from app.models.payment import PaymentTransaction
-from app.models.user import AddressKind, SegmentType, User
+from app.models.user import AddressKind, CustomerSegment, SegmentType, User
 from app.core.countries import TURKEY, country_name
 from app.schemas.address import address_line, international_line
 from app.schemas.admin import AdminOrderItemDetail, AdminOrderListItem, OrderApproveResponse, PaymentFailureRead
@@ -401,7 +401,20 @@ def _list_item(
         items=[_line(item, catalog) for item in order.items],
         payment_failure=(failures or {}).get(order.id),
         exclude_from_stock_and_reports=order.exclude_from_stock_and_reports,
+        customer_segment=_order_segment(order, user),
     )
+
+
+def _order_segment(order: Order, user: User) -> SegmentType:
+    """The order's group: the price list it was charged from (kept on the order),
+    else the account's group as loaded with it, else Perakende. Never a query:
+    `user.segment` is read only when it is already loaded."""
+    if order.segment_code:
+        return SegmentType(order.segment_code)
+    segment = inspect(user).attrs.segment.loaded_value
+    if isinstance(segment, CustomerSegment) and segment.code:
+        return SegmentType(segment.code)
+    return SegmentType.RETAIL
 
 
 @router.get("/orders/{order_id}", response_model=AdminOrderListItem)
