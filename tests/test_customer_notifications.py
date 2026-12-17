@@ -3,7 +3,7 @@ panel's publish flow, and the automatic price-drop / back-in-stock triggers
 with their anti-spam rules."""
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -14,9 +14,28 @@ from app.models.customer_notification import CustomerNotification, NotificationW
 from app.models.settings import ShopSetting
 from app.models.user import SegmentType, User, UserRole
 from app.services import customer_notifications as svc
+from app.services.exchange_rates import Rates, RatesUnavailable
 from tests.conftest import auth_header
 
 NOW = datetime.now(timezone.utc)
+
+
+RATES = {"rates": Rates(bulletin_date=date.today(), try_per_unit={"USD": Decimal("50"), "EUR": Decimal("55")})}
+
+
+@pytest.fixture(autouse=True)
+def fixed_rates(monkeypatch):
+    """TCMB is never asked: the scan gets RATES["rates"] (None = unreachable)."""
+
+    async def rates():
+        if RATES["rates"] is None:
+            raise RatesUnavailable("test: no rates")
+        return RATES["rates"]
+
+    monkeypatch.setattr(svc, "get_rates", rates)
+    saved = RATES["rates"]
+    yield RATES
+    RATES["rates"] = saved
 
 
 @pytest.fixture(autouse=True)
@@ -64,7 +83,7 @@ async def _note(db, groups, *, status="published", published=NOW - timedelta(hou
     return n
 
 
-async def _product(db, segments, prices: dict[SegmentType, str], qty: int = 10):
+async def _product(db, segments, prices: dict[SegmentType, str], qty: int = 10, currency: str = "TRY"):
     suffix = uuid.uuid4().hex[:6]
     product = Product(base_code=f"NTF-{suffix}", name=f"Bildirim Ürünü {suffix}", tags=[])
     db.add(product)
@@ -74,8 +93,9 @@ async def _product(db, segments, prices: dict[SegmentType, str], qty: int = 10):
     await db.flush()
     for code, price in prices.items():
         db.add(VariantPrice(
-            variant_id=variant.id, segment_id=segments[code].id, currency="TRY",
-            price_excl_tax=Decimal(price) / Decimal("1.2"), price_incl_tax=Decimal(price), vat_rate=Decimal("20"),
+            variant_id=variant.id, segment_id=segments[code].id, currency=currency,
+            price_excl_tax=(Decimal(price) / Decimal("1.2")).quantize(Decimal("0.01")), price_incl_tax=Decimal(price),
+            vat_rate=Decimal("20"),
         ))
     db.add(Inventory(variant_id=variant.id, warehouse_type=WarehouseType.RETAIL_STOCK, quantity=qty))
     await db.commit()
@@ -87,7 +107,7 @@ async def _set_price(db, segments, variant, code: SegmentType, price: str):
     await db.execute(
         update(VariantPrice)
         .where(VariantPrice.variant_id == variant.id, VariantPrice.segment_id == segments[code].id)
-        .values(price_incl_tax=Decimal(price), price_excl_tax=Decimal(price) / Decimal("1.2"))
+        .values(price_incl_tax=Decimal(price), price_excl_tax=(Decimal(price) / Decimal("1.2")).quantize(Decimal("0.01")))
     )
     await db.commit()
 
@@ -424,6 +444,131 @@ async def test_a_bulk_repricing_waits_for_approval_even_in_publish_mode(client, 
         await _set_price(db_session, segments, variant, SegmentType.RETAIL, "800")
     result = await svc.scan(db_session, ids)
     assert result["bulk"] is True and result["created"] == svc.BULK_LIMIT + 1
+    statuses = set(
+        (await db_session.scalars(select(CustomerNotification.status).where(CustomerNotification.product_id.in_(ids)))).all()
+    )
+    assert statuses == {"draft"}
+
+
+# ── Foreign-currency prices (TCMB) ────────────────────────────────────────────
+
+
+async def test_a_euro_price_drop_is_announced_in_tl_at_todays_rate(db_session, segments):
+    # BS18's case: €2,60 → €2,45 (−5,8 %), retail whole lira at 55 TL/€.
+    product, variant = await _product(
+        db_session, segments, {SegmentType.RETAIL: "2.60", SegmentType.CAFE: "2.15"}, currency="EUR"
+    )
+    await svc.scan(db_session, [product.id])
+    w = await db_session.get(NotificationWatch, product.id)
+    assert w.prices["RETAIL"] == {"src": "2.60", "cur": "EUR", "tl": "143.00"}  # 2.60 × 55 = 143
+    assert w.prices["CAFE"] == {"src": "2.15", "cur": "EUR", "tl": "118.25"}  # a business group keeps kuruş
+
+    await _set_price(db_session, segments, variant, SegmentType.RETAIL, "2.45")
+    await _set_price(db_session, segments, variant, SegmentType.CAFE, "2.00")
+    assert (await svc.scan(db_session, [product.id]))["created"] == 2
+    by_group = {n.target_groups[0]: n for n in await _autos(db_session, product)}
+    assert (by_group["RETAIL"].old_price, by_group["RETAIL"].new_price) == (Decimal("143.00"), Decimal("135.00"))
+    assert (by_group["CAFE"].old_price, by_group["CAFE"].new_price) == (Decimal("118.25"), Decimal("110.00"))
+    assert "143 ₺" in by_group["RETAIL"].body and "135 ₺" in by_group["RETAIL"].body
+
+
+async def test_a_dollar_price_drop_too(db_session, segments):
+    product, variant = await _product(db_session, segments, {SegmentType.WHOLESALE: "10.00"}, currency="USD")
+    await svc.scan(db_session, [product.id])
+    await _set_price(db_session, segments, variant, SegmentType.WHOLESALE, "9.00")
+    await svc.scan(db_session, [product.id])
+    [n] = await _autos(db_session, product)
+    assert (n.target_groups, n.old_price, n.new_price) == (["WHOLESALE"], Decimal("500.00"), Decimal("450.00"))
+
+
+async def test_the_exchange_rate_alone_never_makes_a_price_drop(db_session, segments, fixed_rates):
+    product, _ = await _product(db_session, segments, {SegmentType.RETAIL: "10.00"}, currency="EUR")
+    await svc.scan(db_session, [product.id])
+    # The lira strengthens 20 %: the TL price falls 550 → 440, the euro price is the same.
+    fixed_rates["rates"] = Rates(bulletin_date=date.today(), try_per_unit={"USD": Decimal("40"), "EUR": Decimal("44")})
+    await svc.scan(db_session, [product.id])
+    assert await _autos(db_session, product) == []
+    w = await db_session.get(NotificationWatch, product.id)
+    await db_session.refresh(w)
+    assert w.prices["RETAIL"] == {"src": "10.00", "cur": "EUR", "tl": "440.00"}  # remembered at the new rate
+
+
+async def test_without_rates_foreign_products_are_skipped_and_their_watch_kept(db_session, segments, fixed_rates):
+    product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "2.60"}, currency="EUR", qty=0)
+    try_product, _ = await _product(db_session, segments, {SegmentType.RETAIL: "100"})
+    await svc.scan(db_session, [product.id, try_product.id])
+    before = dict((await db_session.get(NotificationWatch, product.id)).prices)
+
+    fixed_rates["rates"] = None
+    await _set_price(db_session, segments, variant, SegmentType.RETAIL, "2.00")
+    await _set_stock(db_session, variant, 4)
+    await svc.scan(db_session, [product.id, try_product.id])
+    w = await db_session.get(NotificationWatch, product.id)
+    await db_session.refresh(w)
+    assert w.prices == before  # not compared, not overwritten
+    # Stock needs no rate: back in stock is still noticed.
+    assert [n.category for n in await _autos(db_session, product)] == ["back_in_stock"]
+
+    # The rate is back: the drop is measured from the price kept all along.
+    fixed_rates["rates"] = Rates(bulletin_date=date.today(), try_per_unit={"USD": Decimal("50"), "EUR": Decimal("55")})
+    await svc.scan(db_session, [product.id])
+    drop = [n for n in await _autos(db_session, product) if n.category == "price_drop"]
+    assert [(n.old_price, n.new_price) for n in drop] == [(Decimal("143.00"), Decimal("110.00"))]
+
+
+async def test_without_rates_a_new_foreign_product_is_not_first_seen_yet(db_session, segments, fixed_rates):
+    fixed_rates["rates"] = None
+    product, _ = await _product(db_session, segments, {SegmentType.RETAIL: "2.60"}, currency="EUR")
+    await svc.scan(db_session, [product.id])
+    assert await db_session.get(NotificationWatch, product.id) is None
+
+
+async def test_a_try_only_scan_never_asks_for_rates(db_session, segments, monkeypatch):
+    async def must_not_fetch():
+        raise AssertionError("rates asked for TRY-only products")
+
+    monkeypatch.setattr(svc, "get_rates", must_not_fetch)
+    product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "100"})
+    await svc.scan(db_session, [product.id])
+    await _set_price(db_session, segments, variant, SegmentType.RETAIL, "90")
+    assert (await svc.scan(db_session, [product.id]))["created"] == 1
+
+
+async def test_a_change_of_currency_compares_the_tl_prices(db_session, segments):
+    # Was €2.60 (143 TL); now typed in TRY at 120 → −16 % in TL.
+    product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "2.60"}, currency="EUR")
+    await svc.scan(db_session, [product.id])
+    db_session.add(VariantPrice(
+        variant_id=variant.id, segment_id=segments[SegmentType.RETAIL].id, currency="TRY",
+        price_excl_tax=Decimal("100.00"), price_incl_tax=Decimal("120.00"), vat_rate=Decimal("20"),
+    ))
+    await db_session.commit()
+    await svc.scan(db_session, [product.id])
+    [n] = await _autos(db_session, product)
+    assert (n.old_price, n.new_price) == (Decimal("143.00"), Decimal("120.00"))
+
+
+async def test_a_watch_kept_in_the_first_format_still_compares(db_session, segments):
+    product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "145"})
+    db_session.add(NotificationWatch(product_id=product.id, prices={"RETAIL": "145.00"}, in_stock=True))
+    await db_session.commit()
+    await _set_price(db_session, segments, variant, SegmentType.RETAIL, "137")
+    await svc.scan(db_session, [product.id])
+    [n] = await _autos(db_session, product)
+    assert (n.old_price, n.new_price) == (Decimal("145.00"), Decimal("137.00"))
+
+
+async def test_a_bulk_euro_repricing_is_held_for_approval(client, db_session, segments, admin_user):
+    await client.put(
+        "/api/v1/admin/notifications/settings", headers=auth_header(admin_user), json={"mode": "publish", "min_drop_pct": "5"}
+    )
+    made = [await _product(db_session, segments, {SegmentType.RETAIL: "2.60"}, currency="EUR") for _ in range(svc.BULK_LIMIT + 1)]
+    ids = [p.id for p, _ in made]
+    await svc.scan(db_session, ids)
+    for _, variant in made:
+        await _set_price(db_session, segments, variant, SegmentType.RETAIL, "2.40")
+    result = await svc.scan(db_session, ids)
+    assert result["bulk"] is True
     statuses = set(
         (await db_session.scalars(select(CustomerNotification.status).where(CustomerNotification.product_id.in_(ids)))).all()
     )

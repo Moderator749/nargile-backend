@@ -12,8 +12,11 @@ Admins see every group's, so the panel's own header is never short.
 The automatic triggers (`scan`, every 5 minutes) compare each product on the
 storefront with what they last saw of it (`notification_watch`):
 
-- its lowest TL price (KDV dahil) per group fell by at least the panel's
-  threshold (default 5 %) → "Fiyat Düştü", old → new price, for that group;
+- its lowest price per group, as the storefront charges it (TRY, else USD,
+  else EUR, in TL at the day's TCMB rate), fell by at least the panel's
+  threshold (default 5 %) — measured in the price's own currency, so a move of
+  the exchange rate alone is never a price drop — → "Fiyat Düştü", old → new
+  TL price (both at today's rate), for that group;
   groups that fell by the same amounts share one notification;
 - no colour in stock before, one now → "Tekrar Stokta", for everyone.
 
@@ -31,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -38,7 +42,7 @@ from sqlalchemy import and_, exists, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.models.catalog import Inventory, Product, ProductVariant, VariantPrice, WarehouseType
+from app.models.catalog import CurrencyType, Inventory, Product, ProductVariant, VariantPrice, WarehouseType
 from app.models.customer_notification import (
     ALL,
     AUTO_BACK_IN_STOCK,
@@ -52,6 +56,8 @@ from app.models.customer_notification import (
     NotificationWatch,
 )
 from app.models.user import CustomerSegment, SegmentType, User, UserRole
+from app.services.exchange_rates import Rates, get_rates
+from app.services.pricing_engine import pick_price_row, row_in_try, to_try
 from app.services.shop_settings import read_setting, save_setting
 
 logger = logging.getLogger("notify")
@@ -242,27 +248,95 @@ def _stock_text(name: str) -> tuple[str, str]:
     return f"Tekrar stokta: {name}"[:120], f"{name} yeniden stoklarımızda; tükenmeden siparişinizi verebilirsiniz."
 
 
-async def _current_state(db: AsyncSession, product_ids: list[uuid.UUID] | None):
-    """{product: ({group: lowest TL price}, in_stock)} for every product on the
-    storefront. Joined rather than listed: no query carries thousands of ids."""
+@dataclass(frozen=True)
+class Seen:
+    """A group's price as the scan sees it: the amount as entered (`src`, after
+    VAT) in its own currency, and what the storefront charges for it in TL."""
+
+    src: Decimal
+    cur: str
+    tl: Decimal
+
+    def stored(self) -> dict:
+        return {"src": str(self.src), "cur": self.cur, "tl": str(self.tl)}
+
+    @staticmethod
+    def parse(raw) -> "Seen | None":
+        """A watch entry: the current {"src","cur","tl"}, or the first version's
+        bare TL string (a TRY price then)."""
+        try:
+            if isinstance(raw, dict):
+                return Seen(Decimal(raw["src"]), str(raw["cur"]), Decimal(raw["tl"]))
+            if raw is not None:
+                value = Decimal(raw)
+                return Seen(value, CurrencyType.TRY.value, value)
+        except (InvalidOperation, KeyError, TypeError):
+            pass
+        return None
+
+
+@dataclass
+class Current:
+    prices: dict[str, Seen] = field(default_factory=dict)
+    in_stock: bool = False
+    #: A foreign-currency price could not be put in TL (no rate): its prices
+    #: are neither compared nor remembered this time.
+    unpriced: bool = False
+
+
+async def _rates_or_none() -> Rates | None:
+    try:
+        return await get_rates()
+    except Exception:  # RatesUnavailable, or anything else on the way to TCMB
+        logger.warning("Notification scan: no TCMB rates; foreign-priced products skipped this time.")
+        return None
+
+
+async def _current_state(db: AsyncSession, product_ids: list[uuid.UUID] | None) -> tuple[dict[uuid.UUID, Current], Rates | None]:
+    """{product: Current} for every product on the storefront, priced as the
+    storefront prices it: per colour and group the row it charges (TRY, else
+    USD, else EUR — `pricing_engine.pick_price_row`), in TL at the day's TCMB
+    rate (`row_in_try`: retail whole lira); a group's price is its cheapest
+    colour. Joined rather than listed: no query carries thousands of ids.
+    The rates are only asked for when a foreign row is there to convert."""
     live = [Product.on_storefront()]
     if product_ids is not None:
         live.append(Product.id.in_(product_ids))
     ids = (await db.scalars(select(Product.id).where(*live))).all()
-    state: dict[uuid.UUID, tuple[dict[str, Decimal], bool]] = {pid: ({}, False) for pid in ids}
+    state: dict[uuid.UUID, Current] = {pid: Current() for pid in ids}
     if not ids:
-        return state
-    price_rows = await db.execute(
-        select(ProductVariant.product_id, CustomerSegment.code, func.min(VariantPrice.price_incl_tax))
-        .join(Product, Product.id == ProductVariant.product_id)
-        .join(VariantPrice, VariantPrice.variant_id == ProductVariant.id)
-        .join(CustomerSegment, CustomerSegment.id == VariantPrice.segment_id)
-        .where(*live, ProductVariant.is_active.is_(True), VariantPrice.currency == "TRY")
-        .group_by(ProductVariant.product_id, CustomerSegment.code)
-    )
-    for pid, code, price in price_rows.all():
-        if pid in state:
-            state[pid][0][SegmentType(code).value] = Decimal(price)
+        return state, None
+    rows = (
+        await db.execute(
+            select(ProductVariant.product_id, CustomerSegment.code, VariantPrice)
+            .join(Product, Product.id == ProductVariant.product_id)
+            .join(VariantPrice, VariantPrice.variant_id == ProductVariant.id)
+            .join(CustomerSegment, CustomerSegment.id == VariantPrice.segment_id)
+            .where(*live, ProductVariant.is_active.is_(True))
+        )
+    ).all()
+    by_cell: dict[tuple[uuid.UUID, uuid.UUID, str], list[VariantPrice]] = {}
+    for pid, code, row in rows:
+        by_cell.setdefault((pid, row.variant_id, SegmentType(code).value), []).append(row)
+    picked = {
+        key: row
+        for key, cell in by_cell.items()
+        if (row := pick_price_row(cell, cell[0].segment_id)) is not None
+    }
+    foreign = any(CurrencyType(r.currency) != CurrencyType.TRY for r in picked.values())
+    rates = await _rates_or_none() if foreign else None
+    for (pid, _variant, group), row in picked.items():
+        current = state.get(pid)
+        if current is None:
+            continue
+        converted = row_in_try(row, rates, retail=group == SegmentType.RETAIL.value)
+        if converted is None:
+            current.unpriced = True
+            continue
+        seen = Seen(Decimal(row.price_incl_tax), CurrencyType(row.currency).value, converted[1])
+        best = current.prices.get(group)
+        if best is None or seen.tl < best.tl:
+            current.prices[group] = seen
     stock_rows = await db.execute(
         select(ProductVariant.product_id)
         .join(Product, Product.id == ProductVariant.product_id)
@@ -277,8 +351,29 @@ async def _current_state(db: AsyncSession, product_ids: list[uuid.UUID] | None):
     )
     for (pid,) in stock_rows.all():
         if pid in state:
-            state[pid] = (state[pid][0], True)
-    return state
+            state[pid].in_stock = True
+    return state, rates
+
+
+def _drop(old: Seen, new: Seen, group: str, rates: Rates | None, min_pct: Decimal) -> tuple[Decimal, Decimal] | None:
+    """(old TL, new TL) when this is a price drop worth announcing, else None.
+
+    In the same currency the price as entered is compared — so a lira that
+    strengthens against the euro is never a "price drop" — and the old price is
+    put in TL at today's rate, beside the new one, so the anchor is honest. A
+    change of currency compares the TL figures themselves."""
+    if old.cur == new.cur:
+        if old.src <= 0 or new.src >= old.src or (old.src - new.src) / old.src * 100 < min_pct:
+            return None
+        if new.cur == CurrencyType.TRY.value:
+            return old.src, new.src
+        old_tl = to_try(old.src, old.cur, rates, retail=group == SegmentType.RETAIL.value)
+        if old_tl is None or old_tl <= new.tl:
+            return None
+        return old_tl, new.tl
+    if old.tl <= 0 or new.tl >= old.tl or (old.tl - new.tl) / old.tl * 100 < min_pct:
+        return None
+    return old.tl, new.tl
 
 
 async def _recent_auto(db: AsyncSession, product_id: uuid.UUID, category: str, now: datetime):
@@ -358,7 +453,7 @@ async def scan(db: AsyncSession, product_ids: list[uuid.UUID] | None = None, now
         return {"skipped": True, "created": 0, "updated": 0, "seen": 0, "bulk": False}
     settings_ = await auto_settings(db)
     mode, min_pct = settings_["mode"], settings_["min_drop_pct"]
-    state = await _current_state(db, product_ids)
+    state, rates = await _current_state(db, product_ids)
     if not state:
         await db.commit()
         return {"skipped": False, "created": 0, "updated": 0, "seen": 0, "bulk": False}
@@ -377,30 +472,33 @@ async def scan(db: AsyncSession, product_ids: list[uuid.UUID] | None = None, now
     # First pass: what changed. Nothing is written until the size is known.
     price_events: list[tuple[uuid.UUID, list[tuple[str, Decimal, Decimal]]]] = []
     stock_events: list[uuid.UUID] = []
-    for pid, (prices, in_stock) in state.items():
-        stored = {g: str(p) for g, p in sorted(prices.items())}
+    for pid, current in state.items():
+        stored = {g: seen.stored() for g, seen in sorted(current.prices.items())}
         w = watched.get(pid)
         if w is None:
-            # First sight: remembered, never announced.
-            db.add(NotificationWatch(product_id=pid, prices=stored, in_stock=in_stock))
+            # First sight: remembered, never announced. Not while a price could
+            # not be put in TL: it is first seen once the rate is back.
+            if not current.unpriced:
+                db.add(NotificationWatch(product_id=pid, prices=stored, in_stock=current.in_stock))
             continue
-        drops = []
-        for group, new in prices.items():
-            try:
-                old = Decimal(w.prices.get(group)) if w.prices.get(group) is not None else None
-            except InvalidOperation:
-                old = None
-            if old is None or old <= 0 or new >= old:
-                continue  # a rise or no change: remembered below, never announced
-            if (old - new) / old * 100 >= min_pct:
-                drops.append((group, old, new))
-        if drops:
-            price_events.append((pid, drops))
-        if in_stock and not w.in_stock:
+        if not current.unpriced:
+            drops = []
+            for group, new in current.prices.items():
+                old = Seen.parse(w.prices.get(group))
+                if old is None:
+                    continue  # this group's first sight
+                moved = _drop(old, new, group, rates, min_pct)
+                if moved is not None:
+                    drops.append((group, *moved))
+            if drops:
+                price_events.append((pid, drops))
+            if w.prices != stored:
+                # Rises, the day's rate and small moves alike: remembered, never announced.
+                w.prices = stored
+        if current.in_stock and not w.in_stock:
             stock_events.append(pid)
-        if w.prices != stored or w.in_stock != in_stock:
-            w.prices = stored
-            w.in_stock = in_stock
+        if w.in_stock != current.in_stock:
+            w.in_stock = current.in_stock
 
     # A bulk repricing or a big delivery (an exchange-rate drop, a worksheet
     # applied, a stock import) is not news product by product: past the limit
