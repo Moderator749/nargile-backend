@@ -15,7 +15,7 @@ from app.core.media_rewrite import LocalMediaRewriteMiddleware
 from app.core.trailing_slash import StripTrailingSlashMiddleware
 from app.services import auto_translate, campaigns, exchange_rates, indexnow, storefront_cache
 from app.services import review_requests, transfer_reminders
-from app.services import stock_alerts
+from app.services import customer_notifications, stock_alerts
 from app.services.order_tasks import cancel_expired_pending_orders
 from app.services.shipping.sync import sync_shipments
 
@@ -88,6 +88,14 @@ async def _run_stock_alerts() -> None:
         logger.exception("Back-in-stock notices failed")
 
 
+async def _run_notification_scan() -> None:
+    """Scheduled job: "Bildirimler"'s automatic triggers (price drops, back in stock)."""
+    try:
+        await customer_notifications.scan_job(async_session)
+    except Exception:
+        logger.exception("Notification scan failed")
+
+
 async def _run_rates_check() -> None:
     """Scheduled job: a new TCMB bulletin drops the storefront's cached prices."""
     try:
@@ -132,6 +140,7 @@ def build_scheduler() -> AsyncIOScheduler:
     scheduler.add_job(_run_review_requests, "interval", minutes=30, id="review_requests")
     scheduler.add_job(_run_stock_alerts, "interval", minutes=15, id="stock_alerts")
     scheduler.add_job(_run_rates_check, "interval", minutes=15, id="rates_check")
+    scheduler.add_job(_run_notification_scan, "interval", minutes=5, id="notification_scan")
     if auto_translate.enabled():
         scheduler.add_job(
             _run_translation_sweep,

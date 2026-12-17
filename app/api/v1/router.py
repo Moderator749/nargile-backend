@@ -41,6 +41,8 @@ from app.api.v1.integrations import router as integrations_router
 from app.api.v1.access import admin as admin_access_router
 from app.api.v1.access import router as access_router
 from app.api.v1.admin_aroma_kiosk import router as admin_aroma_kiosk_router
+from app.api.v1.customer_notifications import admin as admin_notifications_router
+from app.api.v1.customer_notifications import router as notifications_router
 
 api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(auth_router)
@@ -84,3 +86,5 @@ api_router.include_router(admin_reviews_router)
 api_router.include_router(guides_router)
 api_router.include_router(admin_guides_router)
 api_router.include_router(admin_aroma_kiosk_router)
+api_router.include_router(notifications_router)
+api_router.include_router(admin_notifications_router)
