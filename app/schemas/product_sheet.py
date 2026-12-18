@@ -131,7 +131,7 @@ class SheetPriceRow(BaseModel):
 class SheetRules(BaseModel):
     is_free_shipping: bool = False
     # "Adet şartı": free carriage only from this many units; null = no condition.
-    free_shipping_min_quantity: int | None = Field(default=None, ge=1)
+    free_shipping_min_quantity: int | None = Field(default=None, ge=1, le=100000)
     has_havale_discount: bool = True
     # "Bayide / Toptanda / Kafede Havale / EFT İndirimi": the same discount for
     # that B2B list too, on this product's lines.
@@ -140,6 +140,10 @@ class SheetRules(BaseModel):
     has_cafe_havale_discount: bool = False
     # "Ciro indirimi": counts towards, and is discounted by, the volume tiers.
     has_volume_discount: bool = True
+    # "Sepet Kuralı" (the "%50 Kuralı") and its own "Adet şartı": null = no
+    # condition, the product stays out of the rule (Product.is_cart_rule_applied).
+    is_cart_rule_applied: bool = False
+    cart_rule_min_quantity: int | None = Field(default=None, ge=1, le=100000)
     gives_points: bool = True
     can_use_points: bool = True
     # "Perakende TL kuruşlu kalsın": keep this product's retail TL price as
@@ -157,9 +161,11 @@ class SheetOpportunity(BaseModel):
     opportunity_color: str | None = Field(default=None, max_length=20)
     # The same rules, as they apply while the deal runs.
     opp_is_free_shipping: bool = False
-    opp_free_shipping_min_quantity: int | None = Field(default=None, ge=1)
+    opp_free_shipping_min_quantity: int | None = Field(default=None, ge=1, le=100000)
     opp_has_havale_discount: bool = True
     opp_has_volume_discount: bool = True
+    opp_is_cart_rule_applied: bool = False
+    opp_cart_rule_min_quantity: int | None = Field(default=None, ge=1, le=100000)
     opp_gives_points: bool = True
     opp_can_use_points: bool = True
 

@@ -49,6 +49,16 @@ class CartLineInfo(BaseModel):
     product_slug: str | None = None
     sku: str
     in_stock: bool
+    # The product's rules as checkout applies them to this colour now (the
+    # Fırsat block's while its deal price is live), for the visitor's estimate:
+    # a snapshot taken when the line was added goes stale once the admin
+    # changes them. `ships_free_from`: "Kargo Bedava" from this many units of
+    # the product (null = off). `cart_rule_from`: the "%50 Kuralı"'s "Adet
+    # şartı" (null = out of the rule). `volume_discount`: "Sepet İndirimi".
+    deal_live: bool = False
+    ships_free_from: int | None = None
+    cart_rule_from: int | None = None
+    volume_discount: bool = True
 
 
 class StockCheckItem(BaseModel):
@@ -85,10 +95,16 @@ class ShippingBreakdown(BaseModel):
     # international: freight and customs, quoted after the order.
     # tier_price: a B2B account, whose price list does not include carriage, so
     # the free-shipping threshold does not apply to it at all.
+    # cart_rule: the "%50 Kuralı" — the products under it are more than half of
+    # the cart and short of their "Adet şartı" (whatever the total).
     reason: Literal[
-        "free", "below_threshold", "freight", "international", "tier_price"
+        "free", "below_threshold", "cart_rule", "freight", "international", "tier_price"
     ]
     free_threshold: Decimal
+    # reason "cart_rule": the one "Adet şartı" (null when the products in the
+    # cart have different ones) and how many of them the cart holds.
+    cart_rule_min_quantity: int | None = None
+    cart_rule_quantity: int | None = None
 
 
 class VolumeTier(BaseModel):
@@ -110,6 +126,9 @@ class CartCalculateResponse(BaseModel):
     # Volume discount ("ciro indirimi"), on the subtotal.
     volume_discount_rate: Decimal
     volume_discount_amount: Decimal
+    # What the ciro tiers are judged on: the lines with "Sepet İndirimi" on
+    # (the subtotal when every product has it).
+    volume_base: Decimal = Decimal("0.00")
     # The next volume tier the cart hasn't reached (for "₺X more for 8%"); None at the top.
     volume_next_tier: VolumeTier | None
     # Bank transfer (havale/EFT) discount: for retail on what's left after the

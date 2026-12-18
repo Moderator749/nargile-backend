@@ -190,9 +190,10 @@ async def test_product_detail_404s(client: AsyncClient):
     assert (await client.get(f"/api/v1/products/{'x' * 256}")).status_code == 422
 
 
-async def test_the_catalog_no_longer_flags_coal_products(client, db_session, segments):
-    """The coal "%50 Kuralı" is gone (2026-12-07): the old "Sepet Kuralı"
-    column stays in the database, but the storefront is no longer told."""
+async def test_the_catalog_states_the_cart_rule_with_its_minimum(client, db_session, segments):
+    """The "%50 Kuralı" retired on 2026-12-07 is back since 2026-12-18 with a
+    minimum per product: the storefront is told both, so the visitor's
+    estimate and the product page can follow checkout."""
     from app.models.catalog import Product, ProductVariant
 
     product = Product(base_code=f"KMR-{uuid.uuid4().hex[:6]}", name="Kömür Testi", tags=[], is_cart_rule_applied=True)
@@ -201,4 +202,5 @@ async def test_the_catalog_no_longer_flags_coal_products(client, db_session, seg
     db_session.add(ProductVariant(product_id=product.id, sku=product.base_code))
     await db_session.commit()
     page = (await client.get(f"/api/v1/products/{product.id}")).json()
-    assert "is_cart_rule_applied" not in page
+    assert page["is_cart_rule_applied"] is True
+    assert page["cart_rule_min_quantity"] is None  # no minimum: out of the rule

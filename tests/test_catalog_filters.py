@@ -181,6 +181,11 @@ async def test_cart_lines_link_a_visitors_lines_without_a_count(client: AsyncCli
         "product_slug": line["product_slug"],
         "sku": normal_v.sku,
         "in_stock": True,
+        # The product's cart rules as they stand (2026-12-18): none switched on.
+        "deal_live": False,
+        "ships_free_from": None,
+        "cart_rule_from": None,
+        "volume_discount": True,
     }
     assert line["product_slug"]
 

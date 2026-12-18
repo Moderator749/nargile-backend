@@ -86,6 +86,17 @@ class ProductRead(BaseModel):
     free_shipping_min_quantity: int | None = None
     opp_is_free_shipping: bool = False
     opp_free_shipping_min_quantity: int | None = None
+    # "Sepet İndirimi": the product counts towards (and takes) the ciro discount
+    # (CheckoutEngine.calculate_volume_discount); the Fırsat block's while the
+    # deal's price applies.
+    has_volume_discount: bool = True
+    opp_has_volume_discount: bool = True
+    # "Sepet Kuralı" (the "%50 Kuralı") with its "Adet şartı" (null = the
+    # product stays out of it): checkout_engine.cart_rule_short.
+    is_cart_rule_applied: bool = False
+    cart_rule_min_quantity: int | None = None
+    opp_is_cart_rule_applied: bool = False
+    opp_cart_rule_min_quantity: int | None = None
 
     @model_validator(mode="after")
     def _gallery_always_has_the_cover(self) -> "ProductRead":

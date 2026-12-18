@@ -70,6 +70,8 @@ RULE_FIELDS = (
     "has_toptan_havale_discount",
     "has_cafe_havale_discount",
     "has_volume_discount",
+    "is_cart_rule_applied",
+    "cart_rule_min_quantity",
     "gives_points",
     "can_use_points",
     "allow_retail_kurus",
@@ -84,6 +86,8 @@ OPPORTUNITY_FIELDS = (
     "opp_free_shipping_min_quantity",
     "opp_has_havale_discount",
     "opp_has_volume_discount",
+    "opp_is_cart_rule_applied",
+    "opp_cart_rule_min_quantity",
     "opp_gives_points",
     "opp_can_use_points",
 )

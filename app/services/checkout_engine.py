@@ -12,7 +12,9 @@ Business rules (all tiers are judged on the merchandise subtotal). The figures
 are the defaults; the admin panel's "Parametreler" page sets the live ones, read
 once per cart (see ``app.services.store_parameters``):
 - Volume discount ("ciro indirimi"): 5% for 30,000-49,999.99 TRY, 8% for >= 50,000
-  — retail only
+  — retail only, and only on the lines whose product has "Sepet İndirimi" on
+  (the Fırsat block's while the deal price applies): the tier is judged on,
+  and the rate taken off, their total alone (since 2026-12-18)
 - Bank transfer discount: 5% for 1-29,999.99 TRY, 7% for >= 30,000, applied
   sequentially: on the amount left after the volume discount — retail. A
   Kafe, Toptan or Bayi line takes a fixed 5% instead, only where its product's
@@ -32,8 +34,12 @@ once per cart (see ``app.services.store_parameters``):
   Free from 3,000 TRY means the shop pays the carrier; below that the shipment
   goes "karşı ödemeli" and the buyer pays the carrier on delivery (which the
   buyer confirms with a checkbox at checkout). A product with "Kargo Bedava"
-  on ships the parcel free at any total. (The old coal "%50 Kuralı" — 20 kg of
-  coal in a coal-dominant cart — was removed on 2026-12-07.)
+  on ships the parcel free at any total, from its "Adet şartı" — counted over
+  all its colours in the cart.
+- The "%50 Kuralı" (back on 2026-12-18, see ``cart_rule_short``): while the
+  products with "Sepet Kuralı" on and an "Adet şartı" make up more than half of
+  a retail cart, it ships free — even past the threshold — only once it holds
+  that many of them; a "Kargo Bedava" line still frees it
 - The shop's own İstanbul run is free for a firm whose registered address is in
   İstanbul, from a subtotal the admin panel sets ("İstanbul içi 20000 ve üzeri
   alışverişlerde ücretsiz teslimat"; see ``app.services.shop_settings``).
@@ -44,6 +50,7 @@ once per cart (see ``app.services.store_parameters``):
 
 import uuid
 from collections.abc import Iterable
+from fractions import Fraction
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -94,6 +101,10 @@ from app.services.tier_access import RESTRICTED_MESSAGE, hidden_product_ids, res
 # ── Constants ────────────────────────────────────────────────────────────────
 
 LOYALTY_OFF = "Sultan Puan programı şu anda kapalı; puan kullanılamıyor"
+
+#: The "%50 Kuralı": the products under it must be MORE than this share of the
+#: cart (by line totals) before their "Adet şartı" counts.
+CART_RULE_SHARE = Decimal("0.5")
 
 
 def try_amount(value: Decimal) -> str:
@@ -195,16 +206,44 @@ class ResolvedCartItem:
     # What one unit cost in TRY before VAT today, for the reports; None when
     # the product has no cost or its currency's rate is not at hand.
     unit_cost: Decimal | None = None
+    # Units of this product in the whole cart under the same rules block (all
+    # its colours at the deal price, or all of them at the regular one), set by
+    # `pool_quantities`; 0 = not pooled yet, the line's own quantity counts.
+    pooled_quantity: int = 0
+
+    @property
+    def _rules(self) -> str:
+        """The prefix of the rules block that applies: the Fırsat block's
+        ("opp_") while the line is at the deal price, else "Genel Kurallar"."""
+        return "opp_" if self.offer_applied else ""
+
+    @property
+    def product_quantity(self) -> int:
+        return self.pooled_quantity or self.quantity
 
     @property
     def ships_free(self) -> bool:
         """The product's "Kargo Bedava" holds for this line: its switch is on
-        (the Fırsat block's while the line is at the deal price) and the line
-        has at least the "Adet şartı" units (none set = any)."""
-        prefix = "opp_" if self.offer_applied else ""
-        on = getattr(self.product, f"{prefix}is_free_shipping", False)
-        minimum = getattr(self.product, f"{prefix}free_shipping_min_quantity", None)
-        return bool(on) and self.quantity >= (minimum or 1)
+        (the Fırsat block's while the line is at the deal price) and the cart
+        has at least the "Adet şartı" units of the product, its colours counted
+        together (none set = any)."""
+        on = getattr(self.product, f"{self._rules}is_free_shipping", False)
+        minimum = getattr(self.product, f"{self._rules}free_shipping_min_quantity", None)
+        return bool(on) and self.product_quantity >= (minimum or 1)
+
+    @property
+    def volume_eligible(self) -> bool:
+        """"Sepet İndirimi": the line counts towards, and takes, the ciro discount."""
+        return bool(getattr(self.product, f"{self._rules}has_volume_discount", True))
+
+    @property
+    def cart_rule_minimum(self) -> int | None:
+        """The "%50 Kuralı"'s "Adet şartı" for this line, or None when its
+        product is out of the rule: "Sepet Kuralı" off, or no minimum set."""
+        if not getattr(self.product, f"{self._rules}is_cart_rule_applied", False):
+            return None
+        minimum = getattr(self.product, f"{self._rules}cart_rule_min_quantity", None)
+        return minimum if minimum and minimum > 0 else None
 
     @property
     def line_total_excl_tax(self) -> Decimal:
@@ -224,6 +263,65 @@ class ResolvedCartItem:
         self.line_total = calculate_line_total(self.unit_price, self.quantity)
         self.tags = self.product.tags or []
 
+
+def _pool_key(item: ResolvedCartItem) -> tuple:
+    product_id = getattr(item.product, "id", None)
+    return (product_id if product_id is not None else id(item.product), item.offer_applied)
+
+
+def pool_quantities(items: list[ResolvedCartItem]) -> None:
+    """Set each line's `pooled_quantity`: the units of its product in the cart
+    under the same rules block. A product's "Adet şartı" is about the product,
+    so 2 red + 1 blue meet a condition of 3. Idempotent."""
+    totals: dict[tuple, int] = {}
+    for item in items:
+        totals[_pool_key(item)] = totals.get(_pool_key(item), 0) + item.quantity
+    for item in items:
+        item.pooled_quantity = totals[_pool_key(item)]
+
+
+@dataclass(frozen=True)
+class CartRuleShortfall:
+    """The "%50 Kuralı" holds a retail cart back from free shipping."""
+
+    # The one "Adet şartı" when every product under the rule in the cart has
+    # the same; None when they differ (each counts as its share of its own).
+    minimum: int | None
+    # Units of those products in the cart.
+    quantity: int
+
+
+def cart_rule_short(items: list[ResolvedCartItem], subtotal: Decimal) -> CartRuleShortfall | None:
+    """The "%50 Kuralı", restored on 2026-12-18 with a minimum per product.
+
+    The lines under the rule are those whose product has "Sepet Kuralı" on and
+    an "Adet şartı" set (the Fırsat block's pair while the line is at the deal
+    price; ResolvedCartItem.cart_rule_minimum). Below or at half of the
+    subtotal they change nothing. Above it the cart must hold enough of them:
+    each product counts as its units over its own minimum, colours together,
+    and the shares must add up to one — 10 of a product needing 20 and 5 of one
+    needing 10 make it, as 20 of the first alone or 10 of the second would.
+    Short of that, the shortfall; otherwise None. Exact (fractions), so the
+    same cart always gets the same answer.
+    """
+    ruled = [i for i in items if i.cart_rule_minimum]
+    if not ruled or subtotal <= 0:
+        return None
+    if sum((i.line_total for i in ruled), Decimal("0.00")) / subtotal <= CART_RULE_SHARE:
+        return None
+    pool_quantities(items)
+    products: dict[tuple, tuple[int, int]] = {}
+    for item in ruled:
+        products[_pool_key(item)] = (item.product_quantity, item.cart_rule_minimum)  # type: ignore[assignment]
+    if sum((Fraction(q, m) for q, m in products.values()), Fraction(0)) >= 1:
+        return None
+    minimums = {m for _, m in products.values()}
+    return CartRuleShortfall(
+        minimum=next(iter(minimums)) if len(minimums) == 1 else None,
+        quantity=sum(q for q, _ in products.values()),
+    )
+
+
 def unit_cost_try(variant: ProductVariant, rates: Rates | None) -> Decimal | None:
     """The variant's cost before VAT in TRY, at `rates` when it is in USD/EUR."""
     if variant.cost_price is None:
@@ -240,7 +338,7 @@ def unit_cost_try(variant: ProductVariant, rates: Rates | None) -> Decimal | Non
 # ── Shipping quote ───────────────────────────────────────────────────────────
 
 ShippingReason = Literal[
-    "free", "below_threshold", "freight", "international", "tier_price"
+    "free", "below_threshold", "cart_rule", "freight", "international", "tier_price"
 ]
 
 
@@ -249,6 +347,8 @@ class ShippingQuote:
     # Always 0.00: carriage is never added to the order. `reason` says who pays it.
     cost: Decimal
     reason: ShippingReason  # who pays the carriage and why, for the cart's explanation
+    # reason "cart_rule": what the "%50 Kuralı" still wants.
+    cart_rule: CartRuleShortfall | None = None
 
     @property
     def free(self) -> bool:
@@ -290,6 +390,8 @@ class CartResult:
     loyalty_eligible: bool = True
     # The parameters this cart was priced with, so the response can state them.
     params: StoreParameters = DEFAULT_PARAMETERS
+    # What the ciro tiers are judged on: the lines with "Sepet İndirimi" on.
+    volume_base: Decimal = Decimal("0.00")
 
 
 # ── Engine ───────────────────────────────────────────────────────────────────
@@ -349,8 +451,12 @@ class CheckoutEngine:
             subtotal, items, shipping_method, perks=perks, istanbul_min=istanbul_min, params=params
         )
         # The three retail promotions, all of them off for a B2B account.
+        # The ciro discount reaches the "Sepet İndirimi" lines only.
+        volume_base = sum((i.line_total for i in items if i.volume_eligible), Decimal("0.00"))
         volume_rate, volume_amount = (
-            self.calculate_volume_discount(subtotal, params) if perks else (Decimal("0.00"), Decimal("0.00"))
+            self.calculate_volume_discount(subtotal, params, base=volume_base)
+            if perks
+            else (Decimal("0.00"), Decimal("0.00"))
         )
         # Sequential: the transfer discount applies to what's left after the volume discount.
         discount_rate, discount_amount = (
@@ -411,6 +517,7 @@ class CheckoutEngine:
             perks_eligible=perks,
             loyalty_eligible=loyalty,
             params=params,
+            volume_base=volume_base,
         )
 
     async def execute_checkout(
@@ -618,18 +725,20 @@ class CheckoutEngine:
 
     @staticmethod
     def calculate_volume_discount(
-        subtotal: Decimal, params: StoreParameters = DEFAULT_PARAMETERS
+        subtotal: Decimal, params: StoreParameters = DEFAULT_PARAMETERS, base: Decimal | None = None
     ) -> tuple[Decimal, Decimal]:
         """Return (rate, amount) of the volume discount ("ciro indirimi"):
-        the rate of the highest tier in `params.volume_tiers` the subtotal
-        reaches. By default:
+        the rate of the highest tier in `params.volume_tiers` that `base` — the
+        total of the lines with "Sepet İndirimi" on, the subtotal if omitted —
+        reaches, taken off `base`. By default:
           - 30,000.00 – 49,999.99 TRY → 5%
           - >= 50,000.00 TRY          → 8%
         """
-        rate = params.volume_rate(subtotal)
+        base = subtotal if base is None else base
+        rate = params.volume_rate(base)
         if not rate:
             return Decimal("0.00"), Decimal("0.00")
-        return rate, (subtotal * rate).quantize(Decimal("0.01"))
+        return rate, (base * rate).quantize(Decimal("0.01"))
 
     @staticmethod
     def calculate_discounts(
@@ -705,12 +814,16 @@ class CheckoutEngine:
         limit the panel sets. `resolve_cart` refuses the method below that, so
         the quote only says so for its own sake. Otherwise, for a
         retail cart the shop pays from `params.free_shipping_threshold` (3,000
-        TRY by default), whether the parcel goes to a door or to a branch —
-        coal or anything else alike (the coal "%50 Kuralı" is gone since
-        2026-12-07).
+        TRY by default), whether the parcel goes to a door or to a branch.
 
-        A product with "Kargo Bedava" on (ResolvedCartItem.ships_free) makes a
-        retail parcel free at any total.
+        In this order, the first that holds decides a retail parcel:
+        1. a product with "Kargo Bedava" on, at its "Adet şartı" over all its
+           colours (ResolvedCartItem.ships_free): free at any total;
+        2. the "%50 Kuralı" (`cart_rule_short`): the products under it are
+           more than half of the cart and short of their "Adet şartı" —
+           "cart_rule", the buyer pays, whatever the total;
+        3. below the threshold: "below_threshold";
+        4. otherwise free.
 
         Free shipping is one of the retail promotions, so ``perks=False`` — a
         B2B account — never reaches that threshold: a tier price does not
@@ -722,6 +835,8 @@ class CheckoutEngine:
         after the order. Anything the shop does not cover is paid on delivery.
         """
         reason: ShippingReason
+        shortfall: CartRuleShortfall | None = None
+        pool_quantities(items)
         if method == ShippingMethod.ISTANBUL_FREE:
             # The shop's own van: free from the limit the panel sets.
             reason = "free" if subtotal >= istanbul_min else "below_threshold"
@@ -737,6 +852,8 @@ class CheckoutEngine:
             # şartı"): the whole parcel goes on the shop, at any total and
             # whatever else is in it — the promise its badge makes.
             reason = "free"
+        elif (shortfall := cart_rule_short(items, subtotal)) is not None:
+            reason = "cart_rule"
         elif subtotal < params.free_shipping_threshold:
             reason = "below_threshold"
         else:
@@ -746,6 +863,7 @@ class CheckoutEngine:
             # The buyer is never charged carriage here; see the class docstring.
             cost=Decimal("0.00"),
             reason=reason,
+            cart_rule=shortfall,
         )
 
     @staticmethod

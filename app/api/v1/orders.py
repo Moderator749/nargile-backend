@@ -108,7 +108,7 @@ async def calculate_cart(
         points_excl = (cart.points_discount * share).quantize(Decimal("0.01"))
         merchandise = cart.subtotal - cart.volume_discount_amount - cart.discount_amount - cart.points_discount
         vat_total = merchandise - (subtotal_excl - volume_excl - discount_excl - points_excl)
-    next_tier = params.next_volume_tier(cart.subtotal)
+    next_tier = params.next_volume_tier(cart.volume_base)
     return CartCalculateResponse(
         subtotal=cart.subtotal,
         perks_eligible=cart.perks_eligible,
@@ -119,9 +119,12 @@ async def calculate_cart(
             receiver_pays=s.receiver_pays,
             reason=s.reason,
             free_threshold=params.free_shipping_threshold,
+            cart_rule_min_quantity=s.cart_rule.minimum if s.cart_rule else None,
+            cart_rule_quantity=s.cart_rule.quantity if s.cart_rule else None,
         ),
         volume_discount_rate=cart.volume_discount_rate,
         volume_discount_amount=cart.volume_discount_amount,
+        volume_base=cart.volume_base,
         volume_next_tier=(
             VolumeTier(threshold=next_tier.threshold, rate=next_tier.rate) if next_tier else None
         ),

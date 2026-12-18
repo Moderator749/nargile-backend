@@ -126,7 +126,10 @@ async def test_sheet_save_writes_every_section(client: AsyncClient, admin_user: 
     assert sheet["stock_total"] == 10
     assert sheet["variants"][0]["stock"] == {"quantity": 10}
     assert sheet["variants"][1]["stock"] == {"quantity": 0}
-    assert "is_cart_rule_applied" not in sheet["rules"]  # the coal rule is retired
+    # The "%50 Kuralı" is back (2026-12-18): off and without a minimum unless sent.
+    assert sheet["rules"]["is_cart_rule_applied"] is False
+    assert sheet["rules"]["cart_rule_min_quantity"] is None
+    assert sheet["opportunity"]["opp_is_cart_rule_applied"] is False
     assert sheet["rules"]["has_havale_discount"] is False
     assert sheet["rules"]["has_dealer_havale_discount"] is True
     assert sheet["rules"]["has_volume_discount"] is False

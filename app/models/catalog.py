@@ -188,9 +188,13 @@ class Product(Base):
     gives_points: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
     # Points may be spent on it.
     can_use_points: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
-    # Former "Sepet Kuralı" (the coal "%50 Kuralı"). Retired 2026-12-07: nothing
-    # reads it any more; the column is kept so no data is lost.
+    # "Sepet Kuralı", the "%50 Kuralı" (retired 2026-12-07, back 2026-12-18
+    # with a minimum per product): while the products with it on and an "Adet
+    # şartı" are more than half of a retail cart, the cart ships free only once
+    # it holds that many of them (checkout_engine.cart_rule_short).
     is_cart_rule_applied: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sa_false())
+    # Its "Adet şartı"; null = no condition, the product stays out of the rule.
+    cart_rule_min_quantity: Mapped[int | None] = mapped_column(Integer)
     # "Perakende TL kuruşlu kalsın": this product's retail TL price is kept as
     # typed (7.50 stays 7.50) instead of being rounded up to whole lira by the
     # product form, a worksheet or an import. Off for every product by default.
@@ -209,6 +213,8 @@ class Product(Base):
     opp_free_shipping_min_quantity: Mapped[int | None] = mapped_column(Integer)
     opp_has_havale_discount: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
     opp_has_volume_discount: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
+    opp_is_cart_rule_applied: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sa_false())
+    opp_cart_rule_min_quantity: Mapped[int | None] = mapped_column(Integer)
     opp_gives_points: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
     opp_can_use_points: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
 

@@ -621,17 +621,34 @@ async def cart_lines(
     """The cart's lines as the cart page shows them before a quote: each live
     colour of a published product with its page, its code and whether the
     central stock has any left. A colour no longer for sale is left out. How
-    many are left is not said (`stock_check` holds a quantity to it)."""
-    return [
-        CartLineInfo(
-            variant_id=v.id,
-            product_id=v.product_id,
-            product_slug=v.product.slug,
-            sku=v.sku,
-            in_stock=stock_on_hand(v.inventory) > 0,
+    many are left is not said (`stock_check` holds a quantity to it).
+
+    With each, the product's cart rules as they stand now — the Fırsat block's
+    while the colour has a live deal — so the visitor's estimate follows an
+    admin's change instead of the snapshot taken when the line was added."""
+    variants = await _live_variants(db, ids)
+    sales = await live_flash_sales(db, [v.id for v in variants], datetime.now(timezone.utc))
+    lines = []
+    for v in variants:
+        deal = v.id in sales
+        rules = "opp_" if deal else ""
+        product = v.product
+        ships_free = getattr(product, f"{rules}is_free_shipping")
+        rule_min = getattr(product, f"{rules}cart_rule_min_quantity")
+        lines.append(
+            CartLineInfo(
+                variant_id=v.id,
+                product_id=v.product_id,
+                product_slug=product.slug,
+                sku=v.sku,
+                in_stock=stock_on_hand(v.inventory) > 0,
+                deal_live=deal,
+                ships_free_from=max(1, getattr(product, f"{rules}free_shipping_min_quantity") or 1) if ships_free else None,
+                cart_rule_from=rule_min if getattr(product, f"{rules}is_cart_rule_applied") and rule_min else None,
+                volume_discount=getattr(product, f"{rules}has_volume_discount"),
+            )
         )
-        for v in await _live_variants(db, ids)
-    ]
+    return lines
 
 
 @router.post("/stock-check", response_model=list[StockCheckLine])
