@@ -290,3 +290,41 @@ class OrderRead(BaseModel):
     return_reason: str | None = None
     created_at: datetime
     items: list[OrderItemRead] = []
+
+
+class CustomerOrderItem(OrderItemRead):
+    """An order line as its buyer sees it on "Siparişlerim": what was bought,
+    from the catalogue as it stands now (the line itself keeps ids and prices).
+
+    The product may have been unpublished or deleted since: the line keeps its
+    name, but `product_slug` and `image_url` are null then, so the page links
+    nowhere broken and shows no photo that may be gone.
+    """
+
+    sku: str | None = None
+    product_code: str | None = None
+    # In the asked language when the product has a translation; else Turkish.
+    product_name: str | None = None
+    # The "Renk" that was sold; null on a colourless product.
+    color_name: str | None = None
+    image_url: str | None = None
+    product_id: uuid.UUID | None = None
+    # Its page, only while it is on the storefront (published, not deleted).
+    product_slug: str | None = None
+
+
+class OrderDetailRead(OrderRead):
+    """One of the customer's own orders, in full (GET /orders/{id or number}):
+    the lines with their products, and the amounts as they were recorded when
+    it was placed, broken down the way the cart showed them."""
+
+    items: list[CustomerOrderItem] = []
+    # The goods, before any discount: the sum of the lines (`total_amount`).
+    subtotal: Decimal
+    # Volume ("ciro") and havale/EFT discounts together — the rest of
+    # `discount_amount` once the two below are taken out.
+    other_discount: Decimal = Decimal("0.00")
+    # Sultan Puan redeemed, in TRY.
+    points_discount: Decimal = Decimal("0.00")
+    # What the customer paid / pays: goods − discounts + carriage.
+    grand_total: Decimal

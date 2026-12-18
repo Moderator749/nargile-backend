@@ -19,10 +19,11 @@ from app.models.order import Order, OrderStatus, PaymentMethod
 from app.models.user import SegmentType, User
 from app.api.v1.payments import CARD_OFF
 from app.schemas.cart import CartCalculateResponse, CartItemBreakdown, ShippingBreakdown, VolumeTier
-from app.schemas.order import CartItemInput, CheckoutRequest, OrderLookup, OrderRead, PaymentInfo, PaymentInfoBank
+from app.schemas.order import CartItemInput, CheckoutRequest, OrderDetailRead, OrderLookup, OrderRead, PaymentInfo, PaymentInfoBank
 from app.services import marketing_consent, order_lifecycle, order_sms, payment_info, sms_settings
 from app.services.contact_phone import fill_missing_phone
 from app.services.delivery import check_delivery_address
+from app.services.order_detail import customer_order_detail
 from app.services.checkout_engine import CheckoutEngine, shows_stock_count
 
 logger = logging.getLogger(__name__)
@@ -449,19 +450,27 @@ async def guest_payment_info(
     )
 
 
-@router.get("/{order_id}", response_model=OrderRead)
+@router.get("/{order_ref}", response_model=OrderDetailRead)
 async def get_order(
-    order_id: uuid.UUID,
+    order_ref: str,
+    lang: str | None = Query(None, description="en | ar — product names in that language; Turkish when absent"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    """One of the caller's own orders in full, by its id or its order number:
+    the lines with their products, delivery, invoice, carriage and the amounts
+    broken down ("Siparişlerim" › Detay, the confirmation page)."""
+    try:
+        match = Order.id == uuid.UUID(order_ref)
+    except ValueError:
+        number = order_ref.strip().upper()
+        if not 6 <= len(number) <= 30:
+            raise HTTPException(status_code=404, detail="Order not found") from None
+        match = func.upper(Order.order_number) == number
     # Another user's order is reported as 404, not 403, to avoid confirming it exists.
-    result = await db.execute(
-        select(Order)
-        .where(Order.id == order_id, Order.user_id == current_user.id)
-        .options(selectinload(Order.items))
+    order = await db.scalar(
+        select(Order).where(match, Order.user_id == current_user.id).options(selectinload(Order.items))
     )
-    order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    return order
+    return await customer_order_detail(db, order, lang)
