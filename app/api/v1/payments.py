@@ -36,7 +36,7 @@ from app.models.catalog import Product, ProductVariant
 from app.models.order import Order, OrderItem, OrderStatus, PaymentMethod
 from app.models.payment import PaymentStatus, PaymentTransaction
 from app.models.user import User
-from app.services import order_lifecycle, order_sms, sms_settings
+from app.services import cari_payments, order_lifecycle, order_sms, sms_settings
 from app.services.paytr_service import (
     IFRAME_URL,
     PaytrCredentials,
@@ -220,6 +220,13 @@ async def paytr_callback(
     if not settings.paytr_configured or not verify_notification(credentials(), form):
         logger.warning("PayTR notification with a bad hash for %s", form.get("merchant_oid"))
         raise HTTPException(status_code=400, detail="PAYTR notification failed: bad hash")
+
+    # One notification URL serves both: a Cari Ödeme's reference starts with
+    # "CARI", an order's with "ORD". The hash above was checked for either.
+    if cari_payments.is_cari_oid(form.get("merchant_oid", "")):
+        await cari_payments.apply_notification(db, form)
+        await db.commit()
+        return "OK"
 
     tx = await db.scalar(select(PaymentTransaction).where(PaymentTransaction.merchant_oid == form["merchant_oid"]))
     if tx is None:

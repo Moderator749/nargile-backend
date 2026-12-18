@@ -28,6 +28,8 @@ from app.api.v1.legal import router as legal_router
 from app.api.v1.settings import router as settings_router
 from app.api.v1.exchange_rates import router as exchange_rates_router
 from app.api.v1.payments import router as payments_router
+from app.api.v1.cari_payments import admin_router as admin_cari_payments_router
+from app.api.v1.cari_payments import router as cari_payments_router
 from app.api.v1.track import router as track_router
 from app.api.v1.stock_alerts import router as stock_alerts_router
 from app.api.v1.wholesale import admin_router as admin_wholesale_router
@@ -50,6 +52,8 @@ api_router.include_router(categories_router)
 api_router.include_router(products_router)
 api_router.include_router(orders_router)
 api_router.include_router(payments_router)
+api_router.include_router(cari_payments_router)
+api_router.include_router(admin_cari_payments_router)
 api_router.include_router(admin_catalog_router)
 api_router.include_router(admin_orders_router)
 api_router.include_router(admin_pricing_router)

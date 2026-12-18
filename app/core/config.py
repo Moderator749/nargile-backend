@@ -161,6 +161,10 @@ class Settings(BaseSettings):
     # 0 / 0: installments allowed, up to whatever the card and PayTR offer.
     PAYTR_NO_INSTALLMENT: int = 0
     PAYTR_MAX_INSTALLMENT: int = 0
+    # Cari Ödeme's return page (Toptan / Bayi). Empty: the storefront's
+    # /account/cari-payment on PAYTR_OK_URL's site. Cari payments are always a
+    # single charge, whatever the two installment settings above say.
+    CARI_PAYMENT_RETURN_URL: str = ""
 
     # ── Yurtiçi Kargo web service (shipments, labels, tracking) ─────────────
     # Yurtiçi issues two web-service accounts under one customer code, and the

@@ -45,3 +45,4 @@ from app.models.customer_notification import (  # noqa: F401
     CustomerNotificationRead,
     NotificationWatch,
 )
+from app.models.cari_payment import CariPayment  # noqa: F401
