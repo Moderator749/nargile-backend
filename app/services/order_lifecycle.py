@@ -315,5 +315,8 @@ async def _release(
 ) -> None:
     await _put_back(db, order)
     order.status = status
+    if status == OrderStatus.PAYMENT_FAILED:
+        # A new failure: on the "Ödeme başarısız" badge until an admin sees it.
+        order.payment_failed_seen_at = None
     order.cancelled_at = now
     order.cancel_reason = reason[:300]

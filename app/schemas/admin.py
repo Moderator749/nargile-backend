@@ -276,3 +276,5 @@ class AdminOrderListItem(BaseModel):
     items: list[AdminOrderItemDetail] = []
     # Only on a PAYMENT_FAILED order.
     payment_failure: PaymentFailureRead | None = None
+    # When an admin saw it on the "Ödeme başarısız" tab; None while it is new there.
+    payment_failed_seen_at: datetime | None = None

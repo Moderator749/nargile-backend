@@ -313,6 +313,11 @@ class Order(Base):
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )
+    # "Ödeme başarısız" tab's badge: when an admin saw this failed card payment
+    # on that tab. NULL while it is new (the badge counts those); a fresh
+    # failure clears it (order_lifecycle._release). Older failures were marked
+    # seen by the migration that added it, so the badge started at zero.
+    payment_failed_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # The one review request e-mail (app.services.review_requests), 24 h after
     # delivery; set before it is sent, so it is never sent twice.
     review_request_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

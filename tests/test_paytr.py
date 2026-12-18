@@ -14,6 +14,7 @@ import base64
 import hashlib
 import hmac
 import json
+import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -21,6 +22,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.api.v1 import payments
 from app.core.config import settings
@@ -526,3 +528,95 @@ async def test_a_payment_after_an_admin_cancelled_the_order_is_left_to_them(
     form = _notification(page["merchant_oid"], "success", 500000)
     assert (await client.post("/api/v1/payments/paytr/callback", data=form)).text == "OK"
     assert (await db_session.get(Order, order["id"], populate_existing=True)).status == "CANCELLED"
+
+
+# ── "Ödeme başarısız" badge: new failures until an admin sees the tab ────────
+
+UNSEEN_URL = "/api/v1/admin/orders/failed/unseen-count"
+MARK_URL = "/api/v1/admin/orders/failed/mark-seen"
+
+
+async def _fail(client, customer_user, variant) -> dict:
+    order, page = await _opened(client, customer_user, variant)
+    form = _notification(page["merchant_oid"], "failed", 500000, failed_reason_code="0", failed_reason_msg="Yetersiz bakiye")
+    assert (await client.post("/api/v1/payments/paytr/callback", data=form)).text == "OK"
+    return order
+
+
+async def _row(client, admin_user, order_id) -> dict:
+    return (await client.get(f"/api/v1/admin/orders/{order_id}", headers=auth_header(admin_user))).json()
+
+
+async def test_a_new_failure_is_on_the_badge_until_the_tab_is_seen(
+    client: AsyncClient, customer_user: User, admin_user: User, catalog, fake_paytr
+):
+    normal_v, _ = catalog
+    admin = auth_header(admin_user)
+    await client.post(MARK_URL, headers=admin)
+    assert (await client.get(UNSEEN_URL, headers=admin)).json()["unseen_failed_count"] == 0
+
+    failed = await _fail(client, customer_user, normal_v)
+    assert (await client.get(UNSEEN_URL, headers=admin)).json()["unseen_failed_count"] == 1
+    assert (await _row(client, admin_user, failed["id"]))["payment_failed_seen_at"] is None
+    # The tab's own count is every failure, seen or not.
+    counts = (await client.get("/api/v1/admin/orders/status-counts", headers=admin)).json()
+    assert counts["PAYMENT_FAILED"] >= 1
+
+    seen = (await client.post(MARK_URL, headers=admin)).json()
+    assert seen == {"unseen_failed_count": 0, "marked": 1}
+    assert (await _row(client, admin_user, failed["id"]))["payment_failed_seen_at"] is not None
+    assert (await client.get(UNSEEN_URL, headers=admin)).json()["unseen_failed_count"] == 0
+    # Seen once stays seen; a second look marks nothing.
+    assert (await client.post(MARK_URL, headers=admin)).json()["marked"] == 0
+    counts_after = (await client.get("/api/v1/admin/orders/status-counts", headers=admin)).json()
+    assert counts_after["PAYMENT_FAILED"] == counts["PAYMENT_FAILED"]
+
+
+async def test_a_paid_or_open_order_is_never_on_the_badge(
+    client: AsyncClient, customer_user: User, admin_user: User, catalog, fake_paytr
+):
+    normal_v, _ = catalog
+    admin = auth_header(admin_user)
+    await client.post(MARK_URL, headers=admin)
+    _, paid_page = await _opened(client, customer_user, normal_v)
+    await _opened(client, customer_user, normal_v)  # left open: AWAITING_PAYMENT
+    await client.post("/api/v1/payments/paytr/callback", data=_notification(paid_page["merchant_oid"], "success", 500000))
+    assert (await client.get(UNSEEN_URL, headers=admin)).json()["unseen_failed_count"] == 0
+
+
+async def test_marking_seen_keeps_to_the_filters_it_was_looked_at_with(
+    client: AsyncClient, customer_user: User, admin_user: User, catalog, fake_paytr
+):
+    normal_v, _ = catalog
+    admin = auth_header(admin_user)
+    await client.post(MARK_URL, headers=admin)
+    await _fail(client, customer_user, normal_v)
+    # A normal order: the "Şube / Test" view of the tab does not see it.
+    assert (await client.post(MARK_URL, headers=admin, params={"kind": "internal"})).json()["marked"] == 0
+    assert (await client.get(UNSEEN_URL, headers=admin, params={"kind": "normal"})).json()["unseen_failed_count"] == 1
+    assert (await client.get(UNSEEN_URL, headers=admin, params={"kind": "internal"})).json()["unseen_failed_count"] == 0
+    assert (await client.post(MARK_URL, headers=admin, params={"kind": "normal"})).json()["marked"] == 1
+
+
+async def test_a_failure_after_a_recovery_is_new_again(
+    client: AsyncClient, db_session: AsyncSession, customer_user: User, admin_user: User, catalog, fake_paytr
+):
+    """`_release` clears the stamp whenever an order fails, so a seen order that
+    fails again (a revived payment that fails once more) is back on the badge."""
+    normal_v, _ = catalog
+    admin = auth_header(admin_user)
+    failed = await _fail(client, customer_user, normal_v)
+    await client.post(MARK_URL, headers=admin)
+    order = await db_session.get(Order, uuid.UUID(failed["id"]), options=[selectinload(Order.items)], populate_existing=True)
+    user = await db_session.get(User, customer_user.id, options=[selectinload(User.segment)])
+    assert order.payment_failed_seen_at is not None
+    await order_lifecycle.fail_payment(db_session, order, user, "tekrar", datetime.now(timezone.utc))
+    await db_session.commit()
+    assert (await client.get(UNSEEN_URL, headers=admin)).json()["unseen_failed_count"] == 1
+    await client.post(MARK_URL, headers=admin)
+
+
+async def test_only_an_admin_reads_or_marks_the_badge(client: AsyncClient, customer_user: User):
+    for method, url in (("get", UNSEEN_URL), ("post", MARK_URL)):
+        assert (await getattr(client, method)(url)).status_code == 401
+        assert (await getattr(client, method)(url, headers=auth_header(customer_user))).status_code == 403
