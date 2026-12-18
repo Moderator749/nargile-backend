@@ -16,14 +16,21 @@ once per cart (see ``app.services.store_parameters``):
   (the Fırsat block's while the deal price applies): the tier is judged on,
   and the rate taken off, their total alone (since 2026-12-18)
 - Bank transfer discount: 5% for 1-29,999.99 TRY, 7% for >= 30,000, applied
-  sequentially: on the amount left after the volume discount — retail. A
+  sequentially: on the amount left after the volume discount — retail, and
+  since 2026-12-18 only on the lines whose product has "Havale / EFT İndirimi"
+  on, whose own total decides the tier. A
   Kafe, Toptan or Bayi line takes a fixed 5% instead, only where its product's
   switch for that list is on, never the 7% step (``app.services.havale``, the
   one rule checkout and the reports share)
 - Sultan Puan: granted when an order is paid (see app.services.wallet), by
-  the loyalty parameters — retail only, and only while the program is on
+  the loyalty parameters — retail only, and only while the program is on; on
+  the "Sultan Puan Kazandırır" lines less their share of the points spent
+  (Order.points_base, since 2026-12-18)
 - Sultan Puan redemption: 1 point = `conversion_rate` TRY (₺1.00 by default),
-  capped at the discounted subtotal — retail only, and only while it is on
+  capped at what the "Sultan Puan ile Alınabilir" lines come to after the ciro
+  and havale discounts — retail only, and only while it is on
+- Each product rule is read from the Fırsat block ("opp_") while the line is
+  at the deal price, else from "Genel Kurallar"
 - Shipping method: each kind of account is offered its own (see
   ``METHODS_BY_ACCOUNT_TYPE``); a nakliye ambarı and an export shipment are
   always paid by the receiver, since the shop cannot quote either at checkout
@@ -53,7 +60,7 @@ from collections.abc import Iterable
 from fractions import Fraction
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Literal
 
 from sqlalchemy import select
@@ -232,6 +239,21 @@ class ResolvedCartItem:
         return bool(on) and self.product_quantity >= (minimum or 1)
 
     @property
+    def takes_retail_havale(self) -> bool:
+        """"Havale / EFT İndirimi": the line takes the retail transfer discount."""
+        return bool(getattr(self.product, f"{self._rules}has_havale_discount", True))
+
+    @property
+    def earns_points(self) -> bool:
+        """"Sultan Puan Kazandırır": the line counts towards the points earned."""
+        return bool(getattr(self.product, f"{self._rules}gives_points", True))
+
+    @property
+    def points_spendable(self) -> bool:
+        """"Sultan Puan ile Alınabilir": points may be spent on the line."""
+        return bool(getattr(self.product, f"{self._rules}can_use_points", True))
+
+    @property
     def volume_eligible(self) -> bool:
         """"Sepet İndirimi": the line counts towards, and takes, the ciro discount."""
         return bool(getattr(self.product, f"{self._rules}has_volume_discount", True))
@@ -392,6 +414,11 @@ class CartResult:
     params: StoreParameters = DEFAULT_PARAMETERS
     # What the ciro tiers are judged on: the lines with "Sepet İndirimi" on.
     volume_base: Decimal = Decimal("0.00")
+    # What Sultan Puan is earned on (Order.points_base), and the most the
+    # points may take off: the "Sultan Puan ile Alınabilir" lines after the
+    # ciro and havale discounts.
+    points_base: Decimal = Decimal("0.00")
+    points_spend_cap: Decimal = Decimal("0.00")
 
 
 # ── Engine ───────────────────────────────────────────────────────────────────
@@ -458,18 +485,48 @@ class CheckoutEngine:
             if perks
             else (Decimal("0.00"), Decimal("0.00"))
         )
-        # Sequential: the transfer discount applies to what's left after the volume discount.
+        # What each line comes to after its share of the ciro discount.
+        after_volume = {
+            id(i): i.line_total - (
+                volume_amount * i.line_total / volume_base if i.volume_eligible and volume_base > 0 else 0
+            )
+            for i in items
+        }
+        # Sequential: the transfer discount applies to what's left after the
+        # volume discount — of the "Havale / EFT İndirimi" lines only, whose
+        # own total decides the tier (5%, 7% from 30,000 TL by default).
+        havale_lines = [i for i in items if i.takes_retail_havale]
+        havale_total = sum((i.line_total for i in havale_lines), Decimal("0.00"))
+        havale_base = sum((after_volume[id(i)] for i in havale_lines), Decimal("0")).quantize(Decimal("0.01"))
         discount_rate, discount_amount = (
-            self.calculate_discounts(subtotal, payment_method, base=subtotal - volume_amount, params=params)
+            self.calculate_discounts(havale_total, payment_method, base=havale_base, params=params)
             if perks
             else (Decimal("0.00"), Decimal("0.00"))
         )
+        # And after its share of that.
+        after_havale = {
+            id(i): after_volume[id(i)] - (
+                discount_amount * after_volume[id(i)] / havale_base
+                if i.takes_retail_havale and havale_base > 0
+                else 0
+            )
+            for i in items
+        }
         if segment_code in HAVALE_SWITCH:
             # A B2B list has no retail perks, but a product may still give it the
             # havale discount ("Bayide / Toptanda / Kafede …"): line by line.
             discount_rate, discount_amount = self.apply_segment_havale(
                 items, segment_code, subtotal, payment_method, params
             )
+
+        # Points are spent on the "Sultan Puan ile Alınabilir" lines only, up to
+        # what they come to after the ciro and havale discounts.
+        spend_net = {id(i): after_havale[id(i)] for i in items if i.points_spendable}
+        spend_total = sum(spend_net.values(), Decimal("0"))
+        spend_cap = min(
+            spend_total.quantize(Decimal("0.01"), rounding=ROUND_DOWN),
+            subtotal - volume_amount - discount_amount,
+        )
 
         # Points redemption: validate and cap
         points_discount = Decimal("0.00")
@@ -486,19 +543,24 @@ class CheckoutEngine:
                     f"bakiyeniz {balance} puan"
                 )
             points_discount, actual_redeemed = self.redeem_points(
-                points_to_redeem, subtotal - volume_amount - discount_amount, params.loyalty
+                points_to_redeem, spend_cap, params.loyalty
             )
 
         net_total = (
             subtotal + shipping.cost - volume_amount - discount_amount - points_discount
         ).quantize(Decimal("0.01"))
-        # Earned on the goods less the points spent (`wallet.earning_base`, which
-        # grants them): the havale and ciro discounts do not reduce it; never shipping.
-        loyalty_points = (
-            self.calculate_loyalty_earnings(net_paid(subtotal, points_discount), params.loyalty)
-            if loyalty
-            else 0
+        # Earned on the "Sultan Puan Kazandırır" lines less their share of the
+        # points spent (`points_base`, which the order keeps for
+        # `wallet.earning_base`): the havale and ciro discounts do not reduce
+        # it; never shipping. Every switch on: the goods less the points spent.
+        earn_lines = [i for i in items if i.earns_points]
+        points_share = (
+            points_discount * sum((spend_net[id(i)] for i in earn_lines if id(i) in spend_net), Decimal("0")) / spend_total
+            if points_discount > 0 and spend_total > 0
+            else Decimal("0")
         )
+        points_base = net_paid(sum((i.line_total for i in earn_lines), Decimal("0.00")), points_share)
+        loyalty_points = self.calculate_loyalty_earnings(points_base, params.loyalty) if loyalty else 0
 
         return CartResult(
             items=items,
@@ -518,6 +580,8 @@ class CheckoutEngine:
             loyalty_eligible=loyalty,
             params=params,
             volume_base=volume_base,
+            points_base=points_base,
+            points_spend_cap=max(spend_cap, Decimal("0.00")),
         )
 
     async def execute_checkout(
@@ -656,6 +720,7 @@ class CheckoutEngine:
             user_id=user.id,
             total_amount=cart.subtotal,
             points_discount=cart.points_discount,
+            points_base=cart.points_base,
             shipping_cost=cart.cargo_cost,
             discount_amount=total_discount,
             payment_method=payment_method,

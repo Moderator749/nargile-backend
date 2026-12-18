@@ -57,13 +57,22 @@ def earning_base(order: Order) -> Decimal:
     toward the annual bonus instead; paid in full with points, on nothing.
     The band and the annual ceiling are judged on this too. Orders from before
     `points_discount` existed spent no points, so this is their goods' total.
+
+    Since 2026-12-18 checkout fixes it on the order (`points_base`): only the
+    lines whose product has "Sultan Puan Kazandırır" on count, less their share
+    of the points spent. Orders from before then have none and earn as above.
     """
+    fixed = getattr(order, "points_base", None)
+    if fixed is not None:
+        return max(fixed, ZERO)
     return net_paid(order.total_amount, order.points_discount or ZERO)
 
 
 def _milestone_amount():
     """`earning_base` in SQL, for the annual bonus's sum."""
-    return func.greatest(Order.total_amount - func.coalesce(Order.points_discount, 0), 0)
+    return func.greatest(
+        func.coalesce(Order.points_base, Order.total_amount - func.coalesce(Order.points_discount, 0)), 0
+    )
 
 
 @dataclass

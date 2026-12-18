@@ -1065,6 +1065,13 @@ def _current_retail_price(product: CatalogProductRead):
     return price.price_incl_tax if price else None
 
 
+def _earns_points(product: CatalogProductRead) -> bool:
+    """"Sultan Puan Kazandırır" for the colour its card opens on: the Fırsat
+    block's switch while that colour's deal price is live, else the general one."""
+    variant = next((v for v in product.variants if v.in_stock), None) or next(iter(product.variants), None)
+    return product.opp_gives_points if variant is not None and variant.flash_sale else product.gives_points
+
+
 @router.get("/sultanpuan", response_model=SultanPuanShowcase)
 async def list_sultanpuan_products(lang: Locale | None = LANG, db: AsyncSession = Depends(get_db)):
     """The homepage's Sultan Puan row: every published product whose current
@@ -1093,7 +1100,10 @@ async def list_sultanpuan_products(lang: Locale | None = LANG, db: AsyncSession 
     priced = [
         (price, product)
         for product in await _catalog_view(db, None, list(result.scalars().all()), lang)
-        if (price := _current_retail_price(product)) is not None and loyalty.band_min <= price <= loyalty.band_max
+        if (price := _current_retail_price(product)) is not None
+        and loyalty.band_min <= price <= loyalty.band_max
+        # A product whose "Sultan Puan Kazandırır" is off earns nothing alone.
+        and _earns_points(product)
     ]
     showcase.products = [product for _, product in sorted(priced, key=lambda pair: pair[0])]
     return showcase

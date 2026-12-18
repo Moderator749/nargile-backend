@@ -125,6 +125,8 @@ async def calculate_cart(
         volume_discount_rate=cart.volume_discount_rate,
         volume_discount_amount=cart.volume_discount_amount,
         volume_base=cart.volume_base,
+        points_base=cart.points_base,
+        points_spend_cap=cart.points_spend_cap,
         volume_next_tier=(
             VolumeTier(threshold=next_tier.threshold, rate=next_tier.rate) if next_tier else None
         ),

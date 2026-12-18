@@ -280,6 +280,11 @@ class Order(Base):
     points_discount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), default=Decimal("0.00"), server_default="0.00"
     )
+    # What the order earns Sultan Puan on, fixed at checkout (2026-12-18): the
+    # lines whose product has "Sultan Puan Kazandırır" on (the Fırsat block's
+    # at the deal price), less their share of the points spent. Null on older
+    # orders, which earn on `total_amount - points_discount` (wallet.earning_base).
+    points_base: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     # The unpaid havale/EFT reminders sent (app.services.transfer_reminders):
     # 0 none, 1 the 2nd-hour one, 2 the 24th-hour one too. Raised before sending.
     transfer_reminders_sent: Mapped[int] = mapped_column(

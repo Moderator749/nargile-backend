@@ -129,6 +129,12 @@ class CartCalculateResponse(BaseModel):
     # What the ciro tiers are judged on: the lines with "Sepet İndirimi" on
     # (the subtotal when every product has it).
     volume_base: Decimal = Decimal("0.00")
+    # Sultan Puan (2026-12-18): what the cart earns on — the "Sultan Puan
+    # Kazandırır" lines less their share of the points spent — and the most the
+    # points may take off: the "Sultan Puan ile Alınabilir" lines after the
+    # ciro and havale discounts.
+    points_base: Decimal = Decimal("0.00")
+    points_spend_cap: Decimal = Decimal("0.00")
     # The next volume tier the cart hasn't reached (for "₺X more for 8%"); None at the top.
     volume_next_tier: VolumeTier | None
     # Bank transfer (havale/EFT) discount: for retail on what's left after the

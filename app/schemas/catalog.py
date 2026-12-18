@@ -91,6 +91,16 @@ class ProductRead(BaseModel):
     # deal's price applies.
     has_volume_discount: bool = True
     opp_has_volume_discount: bool = True
+    # "Havale / EFT İndirimi", "Sultan Puan Kazandırır" and "Sultan Puan ile
+    # Alınabilir" (retail; the Fırsat block's while the deal price applies):
+    # read by checkout since 2026-12-18, so the storefront shows the havale
+    # price and the Sultan Puan badge only where they hold.
+    has_havale_discount: bool = True
+    opp_has_havale_discount: bool = True
+    gives_points: bool = True
+    opp_gives_points: bool = True
+    can_use_points: bool = True
+    opp_can_use_points: bool = True
     # "Sepet Kuralı" (the "%50 Kuralı") with its "Adet şartı" (null = the
     # product stays out of it): checkout_engine.cart_rule_short.
     is_cart_rule_applied: bool = False
