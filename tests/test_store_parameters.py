@@ -24,6 +24,7 @@ from app.services.shop_settings import ISTANBUL_FREE_MIN_KEY
 from app.services.store_parameters import (
     DEFAULT_LOYALTY,
     DEFAULT_PARAMETERS,
+    SNOW_EFFECT_KEY,
     VOLUME_TIERS_KEY,
     StoreParameters,
     Tier,
@@ -287,3 +288,27 @@ async def test_the_istanbul_limit_is_saved_with_the_parameters(
     assert Decimal(public.json()["istanbul_free_min_subtotal"]) == Decimal("15000.00")
     bad = await client.put(URL, headers=auth_header(admin_user), json={**body, "istanbul_free_min_subtotal": "-1"})
     assert bad.status_code == 422
+
+
+async def test_the_snow_switch_defaults_on_and_turns_off_from_the_panel(
+    client: AsyncClient, db_session: AsyncSession, admin_user: User
+):
+    """"Yılbaşı Kar Efekti": on with no row at all, off once saved off (public
+    read follows), and a save that leaves the field out keeps the default."""
+    row = await db_session.get(ShopSetting, SNOW_EFFECT_KEY)
+    if row is not None:
+        await db_session.delete(row)
+        await db_session.commit()
+    assert (await client.get(PUBLIC_URL)).json()["snow_effect_enabled"] is True
+
+    body = {**_body(DEFAULT_PARAMETERS), "snow_effect_enabled": False}
+    resp = await client.put(URL, headers=auth_header(admin_user), json=body)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["snow_effect_enabled"] is False
+    row = await db_session.get(ShopSetting, SNOW_EFFECT_KEY)
+    await db_session.refresh(row)
+    assert row.value == "false"
+    assert (await client.get(PUBLIC_URL)).json()["snow_effect_enabled"] is False
+
+    resp = await client.put(URL, headers=auth_header(admin_user), json=_body(DEFAULT_PARAMETERS))
+    assert resp.json()["snow_effect_enabled"] is True

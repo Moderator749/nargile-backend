@@ -90,6 +90,9 @@ class StoreParametersSchema(BaseModel):
     # "İstanbul İçi B2B Ücretsiz Teslimat Alt Limiti (TL)"; zero puts every
     # İstanbul order on the van for free.
     istanbul_free_min_subtotal: Decimal = Field(ge=0, le=ISTANBUL_FREE_MIN_MAX, decimal_places=2)
+    # "Yılbaşı Kar Efekti": the storefront's snowfall. Optional in a save, so a
+    # panel tab opened before this field existed keeps it on rather than failing.
+    snow_effect_enabled: bool = True
 
     @field_validator("bank_transfer_tiers", "volume_tiers")
     @classmethod
@@ -106,6 +109,7 @@ class StoreParametersSchema(BaseModel):
             volume_tiers=[TierSchema(threshold=t.threshold, rate=t.rate) for t in params.volume_tiers],
             loyalty=LoyaltySchema.of(params.loyalty),
             istanbul_free_min_subtotal=params.istanbul_free_min,
+            snow_effect_enabled=params.snow_effect,
         )
 
     def to_parameters(self) -> StoreParameters:
@@ -118,4 +122,5 @@ class StoreParametersSchema(BaseModel):
             volume_tiers=ladder(self.volume_tiers),
             loyalty=self.loyalty.to_parameters(),
             istanbul_free_min=self.istanbul_free_min_subtotal.quantize(Decimal("0.01")),
+            snow_effect=self.snow_effect_enabled,
         )

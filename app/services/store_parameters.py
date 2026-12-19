@@ -32,6 +32,11 @@ FREE_SHIPPING_THRESHOLD_KEY = "free_shipping_threshold"
 BANK_TRANSFER_TIERS_KEY = "bank_transfer_tiers"
 VOLUME_TIERS_KEY = "volume_tiers"
 
+#: "Yılbaşı Kar Efekti": the storefront's seasonal snowfall. Not a commercial
+#: rule, but the panel switches it on this page. No seeded row: a missing one
+#: means on (the default), so turning it off in January writes "false".
+SNOW_EFFECT_KEY = "snow_effect_enabled"
+
 LOYALTY_ENABLED_KEY = "sultan_puan_enabled"
 LOYALTY_BASE_RATE_KEY = "sultan_puan_base_rate"
 LOYALTY_BAND_MIN_KEY = "sultan_puan_band_min"
@@ -111,6 +116,8 @@ class StoreParameters:
     # "İstanbul içi B2B ücretsiz teslimat": the subtotal from which the shop's
     # own van carries a firm's order for nothing (see ``shop_settings``).
     istanbul_free_min: Decimal = ISTANBUL_FREE_MIN_DEFAULT
+    # "Yılbaşı Kar Efekti" on the storefront (decorative only).
+    snow_effect: bool = True
 
     def volume_rate(self, subtotal: Decimal) -> Decimal:
         return rate_for(self.volume_tiers, subtotal)
@@ -255,7 +262,12 @@ def _loyalty(rows: dict[str, str]) -> LoyaltyParameters:
 
 async def load_parameters(db: AsyncSession) -> StoreParameters:
     """The live parameters, each falling back to its default on its own."""
-    keys = [*parameters_as_rows(DEFAULT_PARAMETERS), *loyalty_as_rows(DEFAULT_LOYALTY), ISTANBUL_FREE_MIN_KEY]
+    keys = [
+        *parameters_as_rows(DEFAULT_PARAMETERS),
+        *loyalty_as_rows(DEFAULT_LOYALTY),
+        ISTANBUL_FREE_MIN_KEY,
+        SNOW_EFFECT_KEY,
+    ]
     result = await db.execute(select(ShopSetting.key, ShopSetting.value).where(ShopSetting.key.in_(keys)))
     rows = {key: value for key, value in result}
     d = DEFAULT_PARAMETERS
@@ -267,6 +279,7 @@ async def load_parameters(db: AsyncSession) -> StoreParameters:
         volume_tiers=_tiers(rows.get(VOLUME_TIERS_KEY), d.volume_tiers),
         loyalty=_loyalty(rows),
         istanbul_free_min=_decimal(rows.get(ISTANBUL_FREE_MIN_KEY), d.istanbul_free_min, ISTANBUL_FREE_MIN_MAX),
+        snow_effect=_bool(rows.get(SNOW_EFFECT_KEY), d.snow_effect),
     )
 
 
@@ -276,6 +289,7 @@ async def save_parameters(db: AsyncSession, params: StoreParameters, admin_id=No
         **parameters_as_rows(params),
         **loyalty_as_rows(params.loyalty),
         ISTANBUL_FREE_MIN_KEY: f"{params.istanbul_free_min.quantize(Decimal('0.01'))}",
+        SNOW_EFFECT_KEY: "true" if params.snow_effect else "false",
     }
     for key, value in rows.items():
         await save_setting(db, key, value, admin_id)
