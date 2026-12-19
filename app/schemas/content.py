@@ -107,6 +107,11 @@ class SocialWidget(BaseModel):
     youtube_href: str | None = Field(default=None, max_length=300)
     youtube_label: str = Field(default="YouTube", max_length=40)
     anchor_label: str = Field(default="Keşfet", max_length=40)
+    # "Karartma efekti (Siyah CSS katmanı)" on each card's uploaded photo: the
+    # dark side veil behind the words. Kept here, in the box's JSON, so no
+    # column is needed; a row saved before these existed reads as on.
+    top_scrim: bool = True
+    bottom_scrim: bool = True
 
     @field_validator("instagram_href", "youtube_href")
     @classmethod

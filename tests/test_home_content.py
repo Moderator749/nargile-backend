@@ -156,6 +156,29 @@ async def test_each_promo_card_takes_its_own_photo(client: AsyncClient, admin_us
     assert cleared.json()["top_card_image_url"] is None and cleared.json()["bottom_card_image_url"] == photos["bottom_card_image_url"]
 
 
+async def test_each_promo_cards_dark_veil_switches_on_its_own(
+    client: AsyncClient, admin_user: User, cleanup, db_session: AsyncSession
+):
+    """"Karartma efekti": on by default and for a widget saved before it existed;
+    each card's switch is saved in the box's widget JSON, no column of its own."""
+    h = auth_header(admin_user)
+    row = (await client.post("/api/v1/admin/promo-boxes", headers=h, json=PROMO)).json()
+    assert (row["widget"]["top_scrim"], row["widget"]["bottom_scrim"]) == (True, True)
+
+    widget = {**PROMO["widget"], "top_scrim": False}
+    saved = await client.put(f"/api/v1/admin/promo-boxes/{row['id']}", headers=h, json={**PROMO, "widget": widget})
+    assert saved.status_code == 200, saved.text
+    public = next(p for p in (await client.get("/api/v1/home/content")).json()["promos"] if p["id"] == row["id"])
+    assert (public["widget"]["top_scrim"], public["widget"]["bottom_scrim"]) == (False, True)
+
+    # A widget stored without the switches (every row before them) reads as on.
+    box = await db_session.get(PromoBox, row["id"])
+    box.widget = {k: v for k, v in box.widget.items() if not k.endswith("_scrim")}
+    await db_session.commit()
+    public = next(p for p in (await client.get("/api/v1/home/content")).json()["promos"] if p["id"] == row["id"])
+    assert (public["widget"]["top_scrim"], public["widget"]["bottom_scrim"]) == (True, True)
+
+
 @pytest.mark.parametrize(
     "bad",
     [
