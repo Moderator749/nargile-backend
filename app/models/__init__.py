@@ -41,6 +41,7 @@ from app.models.wholesale import WholesaleApplication  # noqa: F401
 from app.models.review import ProductReview  # noqa: F401
 from app.models.guide import Guide  # noqa: F401
 from app.models.customer_notification import (  # noqa: F401
+    AdminNotificationRead,
     CustomerNotification,
     CustomerNotificationRead,
     NotificationWatch,

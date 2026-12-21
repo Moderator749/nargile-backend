@@ -18,7 +18,18 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, Numeric, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -87,6 +98,36 @@ class CustomerNotificationRead(Base):
         ForeignKey("customer_notifications.id", ondelete="CASCADE"), primary_key=True, index=True
     )
     read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
+
+
+class AdminNotificationRead(Base):
+    """One admin's own "okundu" on a notification in the panel's "Bildirimler".
+
+    The panel team shares the notifications themselves (one queue, one list)
+    but not what each of them has looked at: a row here is one admin having
+    read one notification, so Admin A reading it — or "Tümünü okundu
+    işaretle" — leaves Admin B's badge and highlight exactly as they were. No
+    row = unread for that admin (within `admin_notification_reads.INBOX`).
+    Kept apart from `customer_notification_reads`, which counts customers.
+    """
+
+    __tablename__ = "admin_notification_reads"
+    __table_args__ = (
+        UniqueConstraint("notification_id", "admin_user_id", name="uq_admin_notification_reads_pair"),
+        # The badge's count: "this admin's rows", probed per notification.
+        Index("ix_admin_notification_reads_admin", "admin_user_id", "notification_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    notification_id: Mapped[int] = mapped_column(
+        ForeignKey("customer_notifications.id", ondelete="CASCADE"), nullable=False
+    )
+    admin_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    read_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_now, server_default=text("now()")
+    )
 
 
 class NotificationWatch(Base):

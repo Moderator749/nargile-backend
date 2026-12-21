@@ -3,8 +3,10 @@
 Customers (`/notifications`): their unread count (the header badge), their
 list, marking one or all read — only ever what `customer_notifications._visible`
 lets their group see. The panel (`/admin/notifications`): write, approve,
-publish, archive, turn down, the automatic triggers' settings, and a manual
-run of the scan.
+publish, archive, turn down, the automatic triggers' settings, a manual run
+of the scan — and each admin's own "okundu" (`admin_notification_reads`):
+the list's `is_read`, the menu badge's `unread`, read / unread / read-all
+are always the signed-in admin's, never the team's.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -38,6 +40,7 @@ from app.schemas.customer_notifications import (
     ScanResult,
     UnreadCount,
 )
+from app.services import admin_notification_reads as admin_reads
 from app.services import customer_notifications as svc
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
@@ -75,8 +78,9 @@ async def read_one(notification_id: int, user: User = Depends(get_account_user),
 # ── Panel ─────────────────────────────────────────────────────────────────────
 
 
-async def _admin_rows(db: AsyncSession, rows: list[CustomerNotification]) -> list[AdminNotification]:
+async def _admin_rows(db: AsyncSession, rows: list[CustomerNotification], me: User) -> list[AdminNotification]:
     ids = [n.id for n in rows]
+    mine = await admin_reads.read_state(db, me, ids)
     reads = dict(
         (
             await db.execute(
@@ -90,7 +94,12 @@ async def _admin_rows(db: AsyncSession, rows: list[CustomerNotification]) -> lis
     names = dict((await db.execute(select(Product.id, Product.name).where(Product.id.in_(pids)))).all()) if pids else {}
     return [
         AdminNotification.model_validate(n).model_copy(
-            update={"read_count": reads.get(n.id, 0), "product_name": names.get(n.product_id)}
+            update={
+                "read_count": reads.get(n.id, 0),
+                "product_name": names.get(n.product_id),
+                "is_read": mine.get(n.id) is not None,
+                "admin_read_at": mine.get(n.id),
+            }
         )
         for n in rows
     ]
@@ -120,7 +129,7 @@ async def _apply(db: AsyncSession, n: CustomerNotification, body: NotificationWr
 async def admin_list(
     view: Literal["pending", "published", "drafts", "archived", "all"] = "all",
     limit: int = Query(100, ge=1, le=300),
-    _: User = Depends(get_current_admin_user),
+    me: User = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     """`pending`: automatic drafts waiting for approval; `drafts`: the manual
@@ -138,14 +147,45 @@ async def admin_list(
     total = await db.scalar(select(func.count()).select_from(q.subquery())) or 0
     order = N.created_at.desc() if view in ("pending", "drafts") else func.coalesce(N.published_at, N.created_at).desc()
     rows = (await db.scalars(q.order_by(order, N.id.desc()).limit(limit))).all()
-    return AdminNotificationList(items=await _admin_rows(db, list(rows)), total=total)
+    return AdminNotificationList(
+        items=await _admin_rows(db, list(rows), me), total=total, unread=await admin_reads.unread_count(db, me)
+    )
 
 
 @admin.get("/counts", response_model=Counts)
-async def admin_counts(_: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
+async def admin_counts(me: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
     N = CustomerNotification
     pending = await db.scalar(select(func.count(N.id)).where(N.status == DRAFT, N.source != MANUAL)) or 0
-    return Counts(pending=pending)
+    return Counts(pending=pending, unread=await admin_reads.unread_count(db, me))
+
+
+@admin.post("/read-all", response_model=UnreadCount)
+async def admin_read_all(me: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
+    """"Tümünü okundu işaretle": for the signed-in admin only."""
+    await admin_reads.mark_all_read(db, me)
+    await db.commit()
+    return UnreadCount(unread=await admin_reads.unread_count(db, me))
+
+
+@admin.post("/{notification_id:int}/read", response_model=UnreadCount)
+async def admin_read_one(
+    notification_id: int, me: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)
+):
+    await _get(db, notification_id)
+    await admin_reads.mark_read(db, me, [notification_id])
+    await db.commit()
+    return UnreadCount(unread=await admin_reads.unread_count(db, me))
+
+
+@admin.post("/{notification_id:int}/unread", response_model=UnreadCount)
+async def admin_unread_one(
+    notification_id: int, me: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)
+):
+    """"Okunmadı işaretle": back on this admin's badge, nobody else's."""
+    await _get(db, notification_id)
+    await admin_reads.mark_unread(db, me, notification_id)
+    await db.commit()
+    return UnreadCount(unread=await admin_reads.unread_count(db, me))
 
 
 @admin.post("", response_model=AdminNotification, status_code=status.HTTP_201_CREATED)
@@ -162,7 +202,7 @@ async def admin_create(
     db.add(n)
     await db.commit()
     await db.refresh(n)
-    return (await _admin_rows(db, [n]))[0]
+    return (await _admin_rows(db, [n], me))[0]
 
 
 @admin.put("/{notification_id:int}", response_model=AdminNotification)
@@ -170,20 +210,22 @@ async def admin_update(
     notification_id: int,
     body: NotificationWrite,
     publish: bool = False,
-    _: User = Depends(get_current_admin_user),
+    me: User = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     n = await _get(db, notification_id)
     await _apply(db, n, body)
     if publish and n.status != PUBLISHED:
         svc.publish(n)
+    # Whoever edits it has read it; the rest of the team has not.
+    await admin_reads.mark_read(db, me, [n.id])
     await db.commit()
     await db.refresh(n)
-    return (await _admin_rows(db, [n]))[0]
+    return (await _admin_rows(db, [n], me))[0]
 
 
 @admin.post("/publish", response_model=AdminNotificationList)
-async def admin_publish(body: BulkIds, _: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
+async def admin_publish(body: BulkIds, me: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
     """"Onayla ve Yayınla": drafts (or archived ones) go live, for their own
     `valid_days` from now. Already live ones are left as they are."""
     rows = (await db.scalars(select(CustomerNotification).where(CustomerNotification.id.in_(body.ids)))).all()
@@ -191,22 +233,28 @@ async def admin_publish(body: BulkIds, _: User = Depends(get_current_admin_user)
     for n in rows:
         if n.status != PUBLISHED:
             svc.publish(n, now)
+    await admin_reads.mark_read(db, me, [n.id for n in rows])
     await db.commit()
-    return AdminNotificationList(items=await _admin_rows(db, list(rows)), total=len(rows))
+    return AdminNotificationList(
+        items=await _admin_rows(db, list(rows), me), total=len(rows), unread=await admin_reads.unread_count(db, me)
+    )
 
 
 @admin.post("/archive", response_model=AdminNotificationList)
-async def admin_archive(body: BulkIds, _: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
+async def admin_archive(body: BulkIds, me: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
     """"Yayından kaldır": off every customer's list at once; reads are kept."""
     rows = (await db.scalars(select(CustomerNotification).where(CustomerNotification.id.in_(body.ids)))).all()
     for n in rows:
         n.status = ARCHIVED
+    await admin_reads.mark_read(db, me, [n.id for n in rows])
     await db.commit()
-    return AdminNotificationList(items=await _admin_rows(db, list(rows)), total=len(rows))
+    return AdminNotificationList(
+        items=await _admin_rows(db, list(rows), me), total=len(rows), unread=await admin_reads.unread_count(db, me)
+    )
 
 
 @admin.post("/reject", response_model=AdminNotificationList)
-async def admin_reject(body: BulkIds, _: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
+async def admin_reject(body: BulkIds, me: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
     """"Reddet": an automatic draft is archived and marked turned down — it keeps
     its product's 24-hour slot, so the same drop does not come straight back.
     A manual draft is simply deleted."""
@@ -221,8 +269,10 @@ async def admin_reject(body: BulkIds, _: User = Depends(get_current_admin_user),
         else:
             n.status = ARCHIVED
             n.rejected = True
+    await db.flush()
+    await admin_reads.mark_read(db, me, [n.id for n in rows if n.source != MANUAL])
     await db.commit()
-    return AdminNotificationList(items=[], total=len(rows))
+    return AdminNotificationList(items=[], total=len(rows), unread=await admin_reads.unread_count(db, me))
 
 
 @admin.delete("/{notification_id:int}", status_code=status.HTTP_204_NO_CONTENT)

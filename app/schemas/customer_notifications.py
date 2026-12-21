@@ -106,11 +106,16 @@ class AdminNotification(NotificationRead):
     valid_days: int
     read_count: int = 0
     product_name: str | None = None
+    #: The signed-in admin's own "okundu" (another admin's never shows here).
+    is_read: bool = True
+    admin_read_at: datetime | None = None
 
 
 class AdminNotificationList(BaseModel):
     items: list[AdminNotification]
     total: int
+    #: The signed-in admin's unread count, for the menu badge.
+    unread: int = 0
 
 
 class AutoSettings(BaseModel):
@@ -123,7 +128,10 @@ class BulkIds(BaseModel):
 
 
 class Counts(BaseModel):
+    #: Automatic drafts waiting for approval: the team's one queue.
     pending: int
+    #: Unread for the signed-in admin alone: the menu badge.
+    unread: int = 0
 
 
 class ScanResult(BaseModel):
