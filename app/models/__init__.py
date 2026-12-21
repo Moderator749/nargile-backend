@@ -47,3 +47,4 @@ from app.models.customer_notification import (  # noqa: F401
     NotificationWatch,
 )
 from app.models.cari_payment import CariPayment  # noqa: F401
+from app.models.admin_seen import AdminCariPaymentSeen, AdminFailedPaymentSeen  # noqa: F401

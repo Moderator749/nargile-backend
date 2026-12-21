@@ -10,7 +10,8 @@ PayTR's notification arrives at ``POST /payments/paytr/callback`` with
 checkout's, and is handed to ``services.cari_payments.apply_notification``.
 
 Admin (`/admin/cari-payments`): the list with filters, totals and the unseen
-count; ``mark-seen`` (the panel's tab was opened); the export for accounting.
+count; ``mark-seen`` (the panel's tab was opened) — both the signed-in
+admin's own (app.services.admin_seen); the export for accounting.
 """
 
 import csv
@@ -25,7 +26,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Select, func, or_, select, update
+from sqlalchemy import Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin_user, get_current_user
@@ -35,6 +36,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.models.cari_payment import FAILED, PAID, PENDING, CariPayment
 from app.models.user import CustomerProfile, User
+from app.services import admin_seen
 from app.services import cari_payments as cari
 from app.services.paytr_service import IFRAME_URL, PaytrError
 from app.services.report_export import Column, workbook
@@ -98,8 +100,11 @@ class AdminCariPaymentRead(CariPaymentRead):
     pos_provider: str
     pos_transaction_id: str | None
     collected_amount: Decimal | None
+    # When an admin (the first to look) saw it; shared by the team.
     admin_seen_at: datetime | None
     completed_at: datetime | None
+    # Whether the signed-in admin has seen it: the "Yeni" mark is theirs alone.
+    seen_by_me: bool = True
 
 
 class CariSummary(BaseModel):
@@ -240,12 +245,6 @@ StatusFilter = Literal["pending", "paid", "failed"]
 SegmentFilter = Literal["WHOLESALE", "DEALER"]
 
 
-def _unseen_query():
-    return select(func.count()).select_from(CariPayment).where(
-        CariPayment.admin_seen_at.is_(None), CariPayment.status == PAID
-    )
-
-
 def _filters(
     status: str | None, segment: str | None, q: str | None, date_from: date | None, date_to: date | None
 ) -> list:
@@ -322,7 +321,7 @@ async def admin_list(
     date_to: date | None = Query(None, description="Up to this day (İstanbul), inclusive"),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
-    _admin: User = Depends(get_current_admin_user),
+    me: User = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     conds = _filters(status, segment, q, date_from, date_to)
@@ -338,35 +337,34 @@ async def admin_list(
     paid_total, paid_count = (await db.execute(_paid_sum())).one()
     month_start = datetime.now(ISTANBUL).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     month_total, month_count = (await db.execute(_paid_sum(CariPayment.paid_at >= month_start))).one()
+    seen = await admin_seen.cari_seen_map(db, me, [p.id for p, _, _ in rows])
     return AdminCariListRead(
-        items=[_admin_read(p, u, pr) for p, u, pr in rows],
+        items=[_admin_read(p, u, pr).model_copy(update={"seen_by_me": seen.get(p.id, True)}) for p, u, pr in rows],
         total=total,
         summary=CariSummary(
             paid_total=Decimal(paid_total), paid_count=paid_count,
             month_paid_total=Decimal(month_total), month_paid_count=month_count,
             filtered_count=total, filtered_paid_total=Decimal(filtered_paid),
         ),
-        unseen_count=await db.scalar(_unseen_query()),
+        unseen_count=await admin_seen.cari_unseen_count(db, me),
     )
 
 
 @admin_router.get("/unseen-count", response_model=UnseenRead)
-async def admin_unseen_count(_admin: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
-    """The "Cari Ödemeler" tab's badge: paid payments no one has looked at."""
-    return UnseenRead(unseen_count=await db.scalar(_unseen_query()))
+async def admin_unseen_count(me: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
+    """The "Cari Ödemeler" tab's badge: paid payments the signed-in admin has
+    not looked at (another admin looking never lowers it)."""
+    return UnseenRead(unseen_count=await admin_seen.cari_unseen_count(db, me))
 
 
 @admin_router.post("/mark-seen", response_model=MarkSeenRead)
-async def admin_mark_seen(_admin: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
-    """The tab was opened: every finished payment not yet seen is now. A page
-    still open (pending) stays unseen until its outcome arrives."""
-    result = await db.execute(
-        update(CariPayment)
-        .where(CariPayment.admin_seen_at.is_(None), CariPayment.status != PENDING)
-        .values(admin_seen_at=datetime.now(timezone.utc))
-    )
+async def admin_mark_seen(me: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
+    """The tab was opened by the signed-in admin: every finished payment is
+    now seen — by them alone. A page still open (pending) stays unseen until
+    its outcome arrives."""
+    marked = await admin_seen.mark_cari_seen(db, me)
     await db.commit()
-    return MarkSeenRead(marked=result.rowcount or 0, unseen_count=await db.scalar(_unseen_query()))
+    return MarkSeenRead(marked=marked, unseen_count=await admin_seen.cari_unseen_count(db, me))
 
 
 STATUS_LABELS = {PAID: "Başarılı", PENDING: "Bekliyor", FAILED: "Başarısız"}

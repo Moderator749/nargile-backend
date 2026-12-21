@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.cari_payment import FAILED, PAID, PENDING, CariPayment
 from app.models.user import CustomerAddress, CustomerSegment, SegmentType, User
+from app.services import admin_seen
 from app.services.paytr_service import TokenRequest, kurus
 
 logger = logging.getLogger(__name__)
@@ -188,8 +189,10 @@ async def apply_notification(db: AsyncSession, form: dict[str, str]) -> None:
     payment.pos_transaction_id = (form.get("transaction_id") or oid)[:64]
     if collected is not None:
         payment.collected_amount = Decimal(collected) / 100
-    # Seen again: the outcome is news to the panel even if the pending row was looked at.
+    # Seen again: the outcome is news to the panel — to every admin — even if
+    # the pending row was looked at.
     payment.admin_seen_at = None
+    await admin_seen.forget_cari(db, payment.id)
 
     if form.get("status") == "success":
         if collected is None or collected != kurus(payment.amount):

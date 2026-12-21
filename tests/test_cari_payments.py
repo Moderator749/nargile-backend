@@ -448,3 +448,71 @@ async def test_test_mode_payments_stay_out_of_the_totals(client, db_session, adm
 async def test_segment_seed_has_both_groups(db_session):
     codes = set((await db_session.scalars(select(CustomerSegment.code))).all())
     assert {SegmentType.WHOLESALE, SegmentType.DEALER} <= {SegmentType(c) for c in codes}
+
+
+# ── "Cari Ödemeler": each admin's own badge ──────────────────────────────────
+
+
+async def _another_admin(db_session, *, role=UserRole.ADMIN, created=None, superadmin=False) -> User:
+    from datetime import datetime, timezone
+
+    user = User(
+        email=f"admin-c-{uuid.uuid4().hex[:8]}@test.com",
+        hashed_password="x",
+        role=role,
+        is_active=True,
+        is_verified=True,
+        is_superadmin=superadmin,
+        created_at=created or datetime.now(timezone.utc),
+    )
+    db_session.add(user)
+    await db_session.commit()
+    await db_session.refresh(user)
+    return user
+
+
+async def _cari_unseen(client, user) -> int:
+    return (await client.get("/api/v1/admin/cari-payments/unseen-count", headers=auth_header(user))).json()["unseen_count"]
+
+
+async def test_two_admins_see_cari_payments_on_their_own(client, db_session, admin_user, toptan, bayi, fake_paytr):
+    b_user = await _another_admin(db_session)
+    ref = await _paid(client, db_session, toptan, "1000")
+    await _paid(client, db_session, bayi, "2000")
+    assert (await _cari_unseen(client, admin_user), await _cari_unseen(client, b_user)) == (2, 2)
+
+    resp = await client.post("/api/v1/admin/cari-payments/mark-seen", headers=auth_header(admin_user))
+    assert resp.json() == {"marked": 2, "unseen_count": 0}
+    assert await _cari_unseen(client, b_user) == 2
+    # The list: "Yeni" is B's alone; the shared stamp is set as before.
+    listed = (await client.get("/api/v1/admin/cari-payments", headers=auth_header(b_user))).json()
+    mine = next(i for i in listed["items"] if i["reference_code"] == ref)
+    assert mine["seen_by_me"] is False and mine["admin_seen_at"] is not None and listed["unseen_count"] == 2
+    a_listed = (await client.get("/api/v1/admin/cari-payments", headers=auth_header(admin_user))).json()
+    assert next(i for i in a_listed["items"] if i["reference_code"] == ref)["seen_by_me"] is True
+
+    # A pending page's outcome is news for both, whoever looked before.
+    pending = (await _initiate(client, toptan, amount="300")).json()
+    await client.post("/api/v1/admin/cari-payments/mark-seen", headers=auth_header(b_user))
+    assert await _cari_unseen(client, b_user) == 0
+    await _post_callback(client, _callback_form(pending["merchant_oid"], "success", "30000"))
+    assert (await _cari_unseen(client, admin_user), await _cari_unseen(client, b_user)) == (1, 1)
+
+
+async def test_promoted_admin_starts_clean_on_both_badges(client, db_session, admin_user, toptan, fake_paytr):
+    from datetime import datetime, timedelta, timezone
+
+    root = await _another_admin(db_session, role=UserRole.SUPER_ADMIN, superadmin=True)
+    staff = await _another_admin(db_session, role=UserRole.STAFF, created=datetime.now(timezone.utc) - timedelta(days=200))
+    await _paid(client, db_session, toptan, "1000")
+    resp = await client.patch(f"/api/v1/admin/users/{staff.id}", json={"role": "ADMIN"}, headers=auth_header(root))
+    assert resp.status_code == 200, resp.text
+    assert await _cari_unseen(client, staff) == 0
+    assert (await client.get("/api/v1/admin/orders/failed/unseen-count", headers=auth_header(staff))).json()[
+        "unseen_failed_count"
+    ] == 0
+    # Joining is not looking: the others still have it, the shared stamp is untouched.
+    assert await _cari_unseen(client, root) == 1
+    row = await db_session.scalar(select(CariPayment).where(CariPayment.user_id == toptan.id).order_by(CariPayment.created_at.desc()))
+    await db_session.refresh(row)
+    assert row.admin_seen_at is None

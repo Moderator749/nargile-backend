@@ -276,5 +276,9 @@ class AdminOrderListItem(BaseModel):
     items: list[AdminOrderItemDetail] = []
     # Only on a PAYMENT_FAILED order.
     payment_failure: PaymentFailureRead | None = None
-    # When an admin saw it on the "Ödeme başarısız" tab; None while it is new there.
+    # When an admin (the first to look) saw it on the "Ödeme başarısız" tab;
+    # None while no one has. Shared by the team: the badge reads the next one.
     payment_failed_seen_at: datetime | None = None
+    # Only on a PAYMENT_FAILED order: whether the signed-in admin has seen it
+    # (the "Yeni" mark is theirs alone — app.services.admin_seen).
+    failed_seen_by_me: bool | None = None

@@ -620,3 +620,90 @@ async def test_only_an_admin_reads_or_marks_the_badge(client: AsyncClient, custo
     for method, url in (("get", UNSEEN_URL), ("post", MARK_URL)):
         assert (await getattr(client, method)(url)).status_code == 401
         assert (await getattr(client, method)(url, headers=auth_header(customer_user))).status_code == 403
+
+
+# ── "Ödeme başarısız": each admin's own badge ────────────────────────────────
+
+
+async def _another_admin(db_session: AsyncSession, *, created: datetime | None = None) -> User:
+    from app.models.user import UserRole
+
+    user = User(
+        email=f"admin-b-{uuid.uuid4().hex[:8]}@test.com",
+        hashed_password="x",
+        role=UserRole.ADMIN,
+        is_active=True,
+        is_verified=True,
+        created_at=created or datetime.now(timezone.utc),
+    )
+    db_session.add(user)
+    await db_session.commit()
+    await db_session.refresh(user)
+    return user
+
+
+async def test_two_admins_see_failures_on_their_own(
+    client: AsyncClient, db_session: AsyncSession, customer_user: User, admin_user: User, catalog, fake_paytr
+):
+    normal_v, _ = catalog
+    b_user = await _another_admin(db_session)
+    a, b = auth_header(admin_user), auth_header(b_user)
+    unseen = lambda h, **p: client.get(UNSEEN_URL, headers=h, params=p)  # noqa: E731
+
+    first = await _fail(client, customer_user, normal_v)
+    second = await _fail(client, customer_user, normal_v)
+    assert (await unseen(a)).json()["unseen_failed_count"] == 2
+    assert (await unseen(b)).json()["unseen_failed_count"] == 2
+
+    # A looks at the tab: seen for A only — B's badge and "Yeni" marks stay.
+    assert (await client.post(MARK_URL, headers=a)).json() == {"unseen_failed_count": 0, "marked": 2}
+    assert (await unseen(a)).json()["unseen_failed_count"] == 0
+    assert (await unseen(b)).json()["unseen_failed_count"] == 2
+    assert (await _row(client, admin_user, first["id"]))["failed_seen_by_me"] is True
+    assert (await _row(client, b_user, first["id"]))["failed_seen_by_me"] is False
+    listed = (await client.get("/api/v1/admin/orders", headers=b, params={"status": "PAYMENT_FAILED"})).json()
+    assert {o["id"]: o["failed_seen_by_me"] for o in listed if o["id"] in (first["id"], second["id"])} == {
+        first["id"]: False,
+        second["id"]: False,
+    }
+    # The shared stamp is still set by the first to look, as before.
+    assert (await _row(client, b_user, first["id"]))["payment_failed_seen_at"] is not None
+
+    # A third failure: new for both.
+    await _fail(client, customer_user, normal_v)
+    assert (await unseen(a)).json()["unseen_failed_count"] == 1
+    assert (await unseen(b)).json()["unseen_failed_count"] == 3
+
+    # B looks: zero for B; A is untouched.
+    assert (await client.post(MARK_URL, headers=b)).json()["marked"] == 3
+    assert (await unseen(b)).json()["unseen_failed_count"] == 0
+    assert (await unseen(a)).json()["unseen_failed_count"] == 1
+    # Orders in other statuses carry no per-admin mark.
+    paid = (await client.get("/api/v1/admin/orders", headers=a, params={"status": "AWAITING_PAYMENT"})).json()
+    assert all(o["failed_seen_by_me"] is None for o in paid)
+
+
+async def test_a_new_failure_is_new_for_every_admin_again(
+    client: AsyncClient, db_session: AsyncSession, customer_user: User, admin_user: User, catalog, fake_paytr
+):
+    normal_v, _ = catalog
+    b_user = await _another_admin(db_session)
+    failed = await _fail(client, customer_user, normal_v)
+    for h in (auth_header(admin_user), auth_header(b_user)):
+        await client.post(MARK_URL, headers=h)
+    order = await db_session.get(Order, uuid.UUID(failed["id"]), options=[selectinload(Order.items)], populate_existing=True)
+    user = await db_session.get(User, customer_user.id, options=[selectinload(User.segment)])
+    await order_lifecycle.fail_payment(db_session, order, user, "tekrar", datetime.now(timezone.utc))
+    await db_session.commit()
+    for h in (auth_header(admin_user), auth_header(b_user)):
+        assert (await client.get(UNSEEN_URL, headers=h)).json()["unseen_failed_count"] == 1
+
+
+async def test_a_new_admin_does_not_inherit_old_failures(
+    client: AsyncClient, db_session: AsyncSession, customer_user: User, admin_user: User, catalog, fake_paytr
+):
+    normal_v, _ = catalog
+    await _fail(client, customer_user, normal_v)
+    newcomer = await _another_admin(db_session, created=datetime.now(timezone.utc) + timedelta(seconds=1))
+    assert (await client.get(UNSEEN_URL, headers=auth_header(newcomer))).json()["unseen_failed_count"] == 0
+    assert (await client.get(UNSEEN_URL, headers=auth_header(admin_user))).json()["unseen_failed_count"] == 1

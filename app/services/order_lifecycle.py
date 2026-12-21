@@ -12,7 +12,7 @@ from app.models.user import SegmentType, User
 from app.services.checkout_engine import CENTRAL_STOCK, stock_on_hand
 from app.services.store_parameters import StoreParameters, load_parameters
 from app.services.wallet import award_for_paid_order
-from app.services import havale, stock_alerts
+from app.services import admin_seen, havale, stock_alerts
 
 
 async def mark_paid(db: AsyncSession, order: Order, now: datetime) -> tuple[int, int]:
@@ -316,7 +316,9 @@ async def _release(
     await _put_back(db, order)
     order.status = status
     if status == OrderStatus.PAYMENT_FAILED:
-        # A new failure: on the "Ödeme başarısız" badge until an admin sees it.
+        # A new failure: on the "Ödeme başarısız" badge until an admin sees
+        # it — every admin's own badge (app.services.admin_seen).
         order.payment_failed_seen_at = None
+        await admin_seen.forget_failed(db, order.id)
     order.cancelled_at = now
     order.cancel_reason = reason[:300]

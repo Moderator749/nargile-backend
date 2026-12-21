@@ -29,6 +29,7 @@ from app.schemas.admin_users import (
     TeamPasswordSet,
 )
 from app.services import admin_notification_reads as admin_reads
+from app.services import admin_seen
 
 router = APIRouter(prefix="/admin/users", tags=["admin-users"])
 
@@ -117,10 +118,12 @@ async def update_member(
     if role is not None:
         joins_admins = role in admin_reads.ADMIN_ROLES and not admin_reads.is_admin(user)
         user.role = role
-        # Into the panel's "Bildirimler" with a clean slate: what is already
-        # there starts read for them (their account may be years old).
+        # Into the panel's "Bildirimler", "Ödeme başarısız" and "Cari Ödemeler"
+        # with a clean slate: what is already there starts read / seen for
+        # them (their account may be years old).
         if joins_admins:
             await admin_reads.start_clean(db, user)
+            await admin_seen.start_clean(db, user)
     if "is_active" in changes and changes["is_active"] is not None:
         if user.is_active and not changes["is_active"]:
             user.token_version = (user.token_version or 0) + 1  # its sessions end now

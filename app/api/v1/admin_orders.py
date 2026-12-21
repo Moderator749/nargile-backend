@@ -9,7 +9,7 @@ from decimal import Decimal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy import case, func, inspect, select, update
+from sqlalchemy import case, func, inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
@@ -33,7 +33,17 @@ from app.core.countries import TURKEY, country_name
 from app.schemas.address import address_line, international_line
 from app.schemas.admin import AdminOrderItemDetail, AdminOrderListItem, OrderApproveResponse, PaymentFailureRead
 from app.schemas.order import OrderItemRead, OrderRead
-from app.services import mailer, order_emails, order_lifecycle, order_sms, payment_failures, shipping, sms_settings, wallet
+from app.services import (
+    admin_seen,
+    mailer,
+    order_emails,
+    order_lifecycle,
+    order_sms,
+    payment_failures,
+    shipping,
+    sms_settings,
+    wallet,
+)
 from app.services.perks import loyalty_perks
 from app.services.pricing_engine import CURRENCY_PREFERENCE
 from app.services.store_parameters import LoyaltyParameters, StoreParameters, load_parameters
@@ -83,7 +93,7 @@ async def list_orders(
     kind: OrderKind = Query("all", description="all | normal | internal (Şube / Test)"),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
-    _admin: User = Depends(get_current_admin_user),
+    me: User = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     stmt = (
@@ -119,7 +129,13 @@ async def list_orders(
     catalog = await _line_catalog(db, orders)
     failures = await _payment_failures(db, orders)
     params = await load_parameters(db)
-    return [_list_item(order, user, catalog, failures, params) for order, user in rows]
+    seen = await admin_seen.failed_seen_map(db, me, [o.id for o in orders])
+    return [_with_seen(_list_item(order, user, catalog, failures, params), seen) for order, user in rows]
+
+
+def _with_seen(item: AdminOrderListItem, seen: dict) -> AdminOrderListItem:
+    """The signed-in admin's own "seen" on a failed order (None on any other)."""
+    return item.model_copy(update={"failed_seen_by_me": seen.get(item.id)})
 
 
 @router.get("/orders/status-counts", response_model=dict[OrderStatus, int])
@@ -140,16 +156,17 @@ async def order_status_counts(
 
 
 class FailedSeen(BaseModel):
-    """The "Ödeme başarısız" tab's badge: failed card payments no admin has seen yet."""
+    """The "Ödeme başarısız" tab's badge: failed card payments the signed-in
+    admin has not seen yet (another admin looking never lowers it)."""
 
     unseen_failed_count: int
     #: Only on mark-seen: how many it has just marked.
     marked: int | None = None
 
 
-def _unseen_failed(shipping_method: ShippingMethod | None, kind: str) -> list:
-    """The badge's orders, under the same İstanbul / kind filters as the tabs."""
-    where = [Order.status == OrderStatus.PAYMENT_FAILED, Order.payment_failed_seen_at.is_(None), *_kind_filter(kind)]
+def _tab_filters(shipping_method: ShippingMethod | None, kind: str) -> list:
+    """The tab's İstanbul / kind filters, as the badge reads them."""
+    where = list(_kind_filter(kind))
     if shipping_method is not None:
         where.append(Order.shipping_method == shipping_method)
     return where
@@ -159,36 +176,30 @@ def _unseen_failed(shipping_method: ShippingMethod | None, kind: str) -> list:
 async def unseen_failed_count(
     shipping_method: ShippingMethod | None = Query(None),
     kind: OrderKind = Query("all", description="all | normal | internal (Şube / Test)"),
-    _admin: User = Depends(get_current_admin_user),
+    me: User = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """How many failed card payments have come in since an admin last looked
-    at the "Ödeme başarısız" tab (the tab's own count, `status-counts`, is
-    every failure ever). Declared before ``/orders/{order_id}``."""
-    where = _unseen_failed(shipping_method, kind)
-    count = await db.scalar(select(func.count()).select_from(Order).where(*where))
-    return FailedSeen(unseen_failed_count=count or 0)
+    """How many failed card payments the signed-in admin has not seen on the
+    "Ödeme başarısız" tab (the tab's own count, `status-counts`, is every
+    failure ever). Declared before ``/orders/{order_id}``."""
+    return FailedSeen(unseen_failed_count=await admin_seen.failed_unseen_count(db, me, _tab_filters(shipping_method, kind)))
 
 
 @router.post("/orders/failed/mark-seen", response_model=FailedSeen)
 async def mark_failed_seen(
     shipping_method: ShippingMethod | None = Query(None),
     kind: OrderKind = Query("all", description="all | normal | internal (Şube / Test)"),
-    _admin: User = Depends(get_current_admin_user),
+    me: User = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """The tab has been looked at: its new failures (under the filters it was
-    looked at with) are seen. The panel calls this once the list is on screen,
-    and for "Tümünü okundu işaretle"."""
-    result = await db.execute(
-        update(Order)
-        .where(*_unseen_failed(shipping_method, kind))
-        .values(payment_failed_seen_at=datetime.now(timezone.utc))
-        .execution_options(synchronize_session="fetch")
-    )
+    """The tab has been looked at by the signed-in admin: their new failures
+    (under the filters it was looked at with) are seen — by them alone. The
+    panel calls this once the list is on screen, and for "Tümünü okundu
+    işaretle"."""
+    filters = _tab_filters(shipping_method, kind)
+    marked = await admin_seen.mark_failed_seen(db, me, filters)
     await db.commit()
-    left = await db.scalar(select(func.count()).select_from(Order).where(*_unseen_failed(shipping_method, kind)))
-    return FailedSeen(unseen_failed_count=left or 0, marked=result.rowcount or 0)
+    return FailedSeen(unseen_failed_count=await admin_seen.failed_unseen_count(db, me, filters), marked=marked)
 
 
 #: How far back a poll looks past its cursor: an order is stamped when its
@@ -473,7 +484,7 @@ def _order_segment(order: Order, user: User) -> SegmentType:
 @router.get("/orders/{order_id}", response_model=AdminOrderListItem)
 async def get_order(
     order_id: uuid.UUID,
-    _admin: User = Depends(get_current_admin_user),
+    me: User = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     """One order as the sheet prints it.
@@ -484,13 +495,14 @@ async def get_order(
     before the customer's note was written, before an address was corrected.
     """
     order, user = await _order_with_user(db, order_id)
-    return _list_item(
+    item = _list_item(
         order,
         user,
         await _line_catalog(db, [order]),
         await _payment_failures(db, [order]),
         await load_parameters(db),
     )
+    return _with_seen(item, await admin_seen.failed_seen_map(db, me, [order.id]))
 
 
 # Pending orders, plus a paid one the shop decides not to ship after all.
