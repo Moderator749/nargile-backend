@@ -63,6 +63,11 @@ OLD_ROOT_ADDRESSES = frozenset({
     "oduman-siseler",
     # 2026-12-10: old addresses Googlebot still asks for, now 301s (lib/legacy/categories.ts).
     "sarf-ve-tuketim-malzemeleri", "wdhookah", "mrwood", "ath-adalya", "de",
+    # 2026-12-21: Search Console 404s, now 301s (lib/legacy/categories.ts).
+    "nargile-luleleri", "nargile-tutunleri", "temizlik-malzemeleri", "sultan-aksesuarlar", "klasik-nargile",
+    "uye-ol", "kayit-ol", "contact", "contact-us", "odeme",
+    # The Malzemeler tree's middle groups (2026-11-06, since taken out): 301s too.
+    "aksesuarlar", "sarf-malzemeleri", "yakicilar",
 })
 RESERVED_ROOT_PATHS = STOREFRONT_PAGES | OLD_ROOT_ADDRESSES
 
