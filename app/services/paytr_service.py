@@ -8,6 +8,7 @@ the merchant salt, and base64-encoded — per PayTR's integration guide:
                   + user_basket + no_installment + max_installment + currency
                   + test_mode, then + merchant_salt
   notification    merchant_oid + merchant_salt + status + total_amount
+  status query    merchant_id + merchant_oid + merchant_salt
 
 Amounts go to PayTR in kuruş (₺12,34 → 1234), and the basket is a base64 JSON
 list of [name, unit price, quantity]. Nothing here touches the database; the
@@ -18,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import re
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
@@ -25,8 +27,11 @@ from decimal import ROUND_HALF_UP, Decimal
 import httpx
 
 TOKEN_URL = "https://www.paytr.com/odeme/api/get-token"
+STATUS_URL = "https://www.paytr.com/odeme/durum-sorgu"
 IFRAME_URL = "https://www.paytr.com/odeme/guvenli/{token}"
 CURRENCY = "TL"
+
+logger = logging.getLogger(__name__)
 
 
 class PaytrError(Exception):
@@ -48,6 +53,14 @@ def _sign(message: str, creds: PaytrCredentials) -> str:
 def kurus(amount: Decimal) -> int:
     """₺12,345 → 1235: what PayTR calls payment_amount."""
     return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def asked_amount_matches(form: dict[str, str], amount: Decimal) -> bool:
+    """Whether the notification is about the amount we asked for: its
+    `payment_amount`, when it says one (installment interest shows only in
+    `total_amount`)."""
+    asked = form.get("payment_amount", "")
+    return not asked or (asked.isdigit() and int(asked) == kurus(amount))
 
 
 def merchant_oid(order_number: str, attempt: int) -> str:
@@ -96,6 +109,35 @@ def verify_notification(creds: PaytrCredentials, form: dict[str, str]) -> bool:
         total_amount=form.get("total_amount", ""),
     )
     return hmac.compare_digest(expected, form.get("hash", ""))
+
+
+#: What a notification's log line says: never the hash, never anything of the card.
+LOGGED_FIELDS = (
+    "merchant_oid", "status", "total_amount", "payment_amount", "failed_reason_code", "failed_reason_msg",
+)
+
+
+def log_notification(form: dict[str, str], action: str, *, level: int = logging.INFO) -> None:
+    """One line per notification, whatever became of it: "PAYTR_CALLBACK {json}".
+    JSON, so a forged field cannot break out of its line."""
+    entry = {k: (form[k][:300] if form.get(k) else None) for k in LOGGED_FIELDS}
+    logger.log(level, "PAYTR_CALLBACK %s", json.dumps({"action": action, **entry}, ensure_ascii=False))
+
+
+async def query_status(creds: PaytrCredentials, oid: str) -> dict:
+    """PayTR's own record of a payment (read only): `status` "success" with
+    `auth_code`, `payment_total`…, or "error" when it collected nothing."""
+    form = {
+        "merchant_id": creds.merchant_id,
+        "merchant_oid": oid,
+        "paytr_token": _sign(f"{creds.merchant_id}{oid}{creds.merchant_salt}", creds),
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            body = (await client.post(STATUS_URL, data=form)).json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise PaytrError(f"PayTR'a ulaşılamadı: {exc}") from exc
+    return body if isinstance(body, dict) else {}
 
 
 @dataclass(frozen=True)

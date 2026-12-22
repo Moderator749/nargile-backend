@@ -27,7 +27,7 @@ from app.models.order import (
     PaymentMethod,
     ShippingMethod,
 )
-from app.models.payment import PaymentTransaction
+from app.models.payment import PaymentStatus, PaymentTransaction
 from app.models.user import AddressKind, CustomerSegment, SegmentType, User
 from app.core.countries import TURKEY, country_name
 from app.schemas.address import address_line, international_line
@@ -128,9 +128,10 @@ async def list_orders(
     orders = [order for order, _ in rows]
     catalog = await _line_catalog(db, orders)
     failures = await _payment_failures(db, orders)
+    auth_codes = await _auth_codes(db, orders)
     params = await load_parameters(db)
     seen = await admin_seen.failed_seen_map(db, me, [o.id for o in orders])
-    return [_with_seen(_list_item(order, user, catalog, failures, params), seen) for order, user in rows]
+    return [_with_seen(_list_item(order, user, catalog, failures, params, auth_codes), seen) for order, user in rows]
 
 
 def _with_seen(item: AdminOrderListItem, seen: dict) -> AdminOrderListItem:
@@ -282,6 +283,20 @@ async def _payment_failures(db: AsyncSession, orders: Sequence[Order]) -> dict[u
         if failure is not None:
             out[order.id] = PaymentFailureRead(**{**failure.__dict__, "source": failure.source.value})
     return out
+
+
+async def _auth_codes(db: AsyncSession, orders: Sequence[Order]) -> dict[uuid.UUID, str]:
+    """"Banka Onay Kodu": the bank's approval code of each order's collected card payment."""
+    rows = await db.execute(
+        select(PaymentTransaction.order_id, PaymentTransaction.bank_auth_code)
+        .where(
+            PaymentTransaction.order_id.in_([o.id for o in orders]),
+            PaymentTransaction.status == PaymentStatus.SUCCESS,
+            PaymentTransaction.bank_auth_code.is_not(None),
+        )
+        .order_by(PaymentTransaction.completed_at)
+    )
+    return {order_id: code for order_id, code in rows}
 
 
 # Per ordered variant: (sku, product code, product name, colour, VAT rate).
@@ -442,6 +457,7 @@ def _list_item(
     catalog: LineCatalog,
     failures: dict[uuid.UUID, PaymentFailureRead] | None = None,
     params: StoreParameters | None = None,
+    auth_codes: dict[uuid.UUID, str] | None = None,
 ) -> AdminOrderListItem:
     """`params` (the live store parameters, with `user.segment` loaded) only
     where the "WhatsApp ile Kurtar" message is written from the answer."""
@@ -463,6 +479,7 @@ def _list_item(
         store_approved_by_name=order.store_approved_by_name,
         items=[_line(item, catalog) for item in order.items],
         payment_failure=(failures or {}).get(order.id),
+        bank_auth_code=(auth_codes or {}).get(order.id),
         payment_failed_seen_at=order.payment_failed_seen_at,
         exclude_from_stock_and_reports=order.exclude_from_stock_and_reports,
         customer_segment=_order_segment(order, user),
@@ -501,6 +518,7 @@ async def get_order(
         await _line_catalog(db, [order]),
         await _payment_failures(db, [order]),
         await load_parameters(db),
+        await _auth_codes(db, [order]),
     )
     return _with_seen(item, await admin_seen.failed_seen_map(db, me, [order.id]))
 
@@ -688,7 +706,7 @@ async def ship_order(
         # A branch's or test account's order tells nobody it shipped (order_sms does the same).
         await mailer.send(order_emails.order_shipped(order, user.full_name, user.email, lines))
     background.add_task(order_sms.notify, factory, order.id, sms_settings.ORDER_SHIPPED)
-    return _list_item(order, user, catalog)
+    return _list_item(order, user, catalog, auth_codes=await _auth_codes(db, [order]))
 
 
 @router.get("/shipping/integrations", response_model=ShippingIntegrationRead)
@@ -726,7 +744,7 @@ async def refresh_shipment(
     shipping.apply_status(order, status, datetime.now(timezone.utc))
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
-    return _list_item(order, user, await _line_catalog(db, [order]))
+    return _list_item(order, user, await _line_catalog(db, [order]), auth_codes=await _auth_codes(db, [order]))
 
 
 @router.post("/orders/{order_id}/shipment/cancel", response_model=AdminOrderListItem)
@@ -750,7 +768,7 @@ async def cancel_shipment(
     order.shipped_at = order.tracking_code = order.tracking_url = None
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
-    return _list_item(order, user, await _line_catalog(db, [order]))
+    return _list_item(order, user, await _line_catalog(db, [order]), auth_codes=await _auth_codes(db, [order]))
 
 
 @router.post("/orders/{order_id}/cancel", response_model=AdminOrderListItem)
@@ -772,7 +790,7 @@ async def cancel_order(
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
     # Same shape as the list, so the admin's open order sheet can replace the row.
-    return _list_item(order, user, await _line_catalog(db, [order]))
+    return _list_item(order, user, await _line_catalog(db, [order]), auth_codes=await _auth_codes(db, [order]))
 
 
 @router.post("/orders/{order_id}/deliver-in-store", response_model=AdminOrderListItem)
@@ -792,7 +810,7 @@ async def deliver_in_store(
     await order_lifecycle.deliver_in_store(db, order, datetime.now(timezone.utc))
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
-    return _list_item(order, user, await _line_catalog(db, [order]))
+    return _list_item(order, user, await _line_catalog(db, [order]), auth_codes=await _auth_codes(db, [order]))
 
 
 @router.post("/orders/{order_id}/return", response_model=AdminOrderListItem)
@@ -817,7 +835,7 @@ async def return_order(
     )
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
-    return _list_item(order, user, await _line_catalog(db, [order]))
+    return _list_item(order, user, await _line_catalog(db, [order]), auth_codes=await _auth_codes(db, [order]))
 
 
 @router.post("/orders/{order_id}/recover", response_model=AdminOrderListItem)
@@ -845,7 +863,7 @@ async def recover_order(
         raise HTTPException(status_code=409, detail=f"Stok yetersiz, sipariş kurtarılamadı — {exc}") from exc
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
-    return _list_item(order, user, await _line_catalog(db, [order]))
+    return _list_item(order, user, await _line_catalog(db, [order]), auth_codes=await _auth_codes(db, [order]))
 
 
 @router.post("/orders/{order_id}/recover-to-transfer", response_model=AdminOrderListItem)
@@ -872,7 +890,7 @@ async def recover_to_transfer(
         raise HTTPException(status_code=409, detail=f"Stok yetersiz, bu sipariş kurtarılamaz — {exc}") from exc
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
-    return _list_item(order, user, await _line_catalog(db, [order]), params=await load_parameters(db))
+    return _list_item(order, user, await _line_catalog(db, [order]), params=await load_parameters(db), auth_codes=await _auth_codes(db, [order]))
 
 
 @router.post("/orders/{order_id}/revert-recovery", response_model=AdminOrderListItem)
@@ -893,7 +911,7 @@ async def revert_recovery(
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
     # A failed payment again: with its PayTR record, as the list shows one.
-    return _list_item(order, user, await _line_catalog(db, [order]), await _payment_failures(db, [order]))
+    return _list_item(order, user, await _line_catalog(db, [order]), await _payment_failures(db, [order]), auth_codes=await _auth_codes(db, [order]))
 
 
 @router.put("/orders/{order_id}/internal-note", response_model=AdminOrderListItem)
@@ -909,7 +927,7 @@ async def set_internal_note(
     order.internal_note = (payload.internal_note or "").strip() or None
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
-    return _list_item(order, user, await _line_catalog(db, [order]))
+    return _list_item(order, user, await _line_catalog(db, [order]), auth_codes=await _auth_codes(db, [order]))
 
 
 @router.post("/orders/{order_id}/store-approval", response_model=AdminOrderListItem)
@@ -940,4 +958,4 @@ async def set_store_approval(
         order.store_approved_at = order.store_approved_by = order.store_approved_by_name = None
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
-    return _list_item(order, user, await _line_catalog(db, [order]))
+    return _list_item(order, user, await _line_catalog(db, [order]), auth_codes=await _auth_codes(db, [order]))

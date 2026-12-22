@@ -44,6 +44,8 @@ class PaymentTransaction(Base):
     payment_type: Mapped[str | None] = mapped_column(String(20))
     failed_reason_code: Mapped[str | None] = mapped_column(String(20))
     failed_reason_msg: Mapped[str | None] = mapped_column(String(300))
+    # The bank's approval code, from PayTR's status query (the notification has none).
+    bank_auth_code: Mapped[str | None] = mapped_column(String(20))
     # The notification as PayTR posted it (minus nothing secret: it carries none).
     callback_payload: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(

@@ -27,7 +27,7 @@ from app.core.config import settings
 from app.models.cari_payment import FAILED, PAID, PENDING, CariPayment
 from app.models.user import CustomerAddress, CustomerSegment, SegmentType, User
 from app.services import admin_seen
-from app.services.paytr_service import TokenRequest, kurus
+from app.services.paytr_service import TokenRequest, asked_amount_matches, kurus
 
 logger = logging.getLogger(__name__)
 
@@ -169,17 +169,28 @@ def token_request(
     )
 
 
-async def apply_notification(db: AsyncSession, form: dict[str, str]) -> None:
-    """PayTR's (already verified) notification for a cari payment. Locked on
-    the row and applied once: a repeat of a notification already recorded —
-    PayTR retries until it hears "OK" — changes nothing. The caller commits."""
+async def apply_notification(db: AsyncSession, form: dict[str, str]) -> str:
+    """PayTR's (already verified) notification for a cari payment; answers what
+    was done, for the log. Locked on the row. Only "paid" is final: PayTR's
+    page lets the customer try again under the same reference, so a "failed"
+    may be followed by the success that counts. A repeat of a notification
+    already recorded changes nothing. The caller commits."""
     oid = form.get("merchant_oid", "")
-    payment = await db.scalar(select(CariPayment).where(CariPayment.merchant_oid == oid).with_for_update())
+    payment = await db.scalar(
+        select(CariPayment).where(CariPayment.merchant_oid == oid).with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if payment is None:
         logger.error("PayTR notification for unknown cari merchant_oid %s", oid)
-        return
-    if payment.status != PENDING:
-        return
+        return "ignored_unknown_oid"
+    success = form.get("status") == "success"
+    if payment.status == PAID:
+        return "ignored_duplicate_success" if success else "ignored_failed_after_success"
+    was_failed = payment.status == FAILED
+    if was_failed and not success:
+        return "ignored_repeat_failed"
+    if was_failed and payment.callback_payload == form:
+        return "ignored_repeat_amount_mismatch"
 
     now = datetime.now(timezone.utc)
     total = form.get("total_amount", "")
@@ -194,8 +205,8 @@ async def apply_notification(db: AsyncSession, form: dict[str, str]) -> None:
     payment.admin_seen_at = None
     await admin_seen.forget_cari(db, payment.id)
 
-    if form.get("status") == "success":
-        if collected is None or collected != kurus(payment.amount):
+    if success:
+        if collected is None or collected != kurus(payment.amount) or not asked_amount_matches(form, payment.amount):
             # A single charge collects exactly what was asked; anything else is for a person.
             payment.status = FAILED
             payment.failure_reason = (
@@ -203,13 +214,14 @@ async def apply_notification(db: AsyncSession, form: dict[str, str]) -> None:
                 "PayTR panelinden elle kontrol edin."
             )[:300]
             logger.error("PayTR cari %s collected %s kuruş, expected %s", oid, total, kurus(payment.amount))
-            return
+            return "amount_mismatch_review"
         payment.status = PAID
         payment.paid_at = now
         payment.failure_reason = None
-        return
+        return "revived_from_failed" if was_failed else "paid"
 
     payment.status = FAILED
     code = form.get("failed_reason_code") or ""
     msg = form.get("failed_reason_msg") or "Ödeme tamamlanamadı"
     payment.failure_reason = (f"{msg} (kod {code})" if code else msg)[:300]
+    return "failed"

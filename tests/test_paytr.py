@@ -10,6 +10,7 @@ Covers:
 - An abandoned payment page released by the hourly job
 """
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -47,7 +48,7 @@ from app.services.paytr_service import (
     token_hash,
     verify_notification,
 )
-from tests.conftest import auth_header
+from tests.conftest import auth_header, own_sessions
 from tests.test_operations import _checkout
 
 CREDS = PaytrCredentials("100000", "test-merchant-key", "test-merchant-salt")
@@ -299,7 +300,9 @@ async def test_a_short_payment_does_not_pay_the_order(
     order, page = await _opened(client, customer_user, normal_v)  # ₺5,000 = 500000 kuruş
     form = _notification(page["merchant_oid"], "success", 100)
     assert (await client.post("/api/v1/payments/paytr/callback", data=form)).text == "OK"
-    assert (await db_session.get(Order, order["id"], populate_existing=True)).status == "AWAITING_PAYMENT"
+    kept = await db_session.get(Order, order["id"], populate_existing=True)
+    assert kept.status == "AWAITING_PAYMENT" and kept.paid_at is None
+    assert "İNCELEME GEREKLİ" in kept.internal_note
 
 
 async def test_an_abandoned_payment_page_is_released_by_the_hourly_job(
@@ -528,6 +531,180 @@ async def test_a_payment_after_an_admin_cancelled_the_order_is_left_to_them(
     form = _notification(page["merchant_oid"], "success", 500000)
     assert (await client.post("/api/v1/payments/paytr/callback", data=form)).text == "OK"
     assert (await db_session.get(Order, order["id"], populate_existing=True)).status == "CANCELLED"
+
+
+# ── A second try on the same page (one merchant_oid, several notifications) ──
+
+
+async def _notify(client: AsyncClient, oid: str, status: str, total: int, **extra) -> None:
+    resp = await client.post("/api/v1/payments/paytr/callback", data=_notification(oid, status, total, **extra))
+    assert (resp.status_code, resp.text) == (200, "OK")
+
+
+async def _tx(db: AsyncSession, oid: str) -> PaymentTransaction:
+    return await db.scalar(
+        select(PaymentTransaction).where(PaymentTransaction.merchant_oid == oid).execution_options(populate_existing=True)
+    )
+
+
+async def _placed_texts(db: AsyncSession, order_id: str) -> int:
+    logs = (await db.scalars(select(NotificationLog).where(NotificationLog.purpose == "order_placed"))).all()
+    return sum((log.meta or {}).get("order_id") == order_id for log in logs)
+
+
+async def test_a_second_try_on_the_same_page_pays_the_order(
+    client: AsyncClient, db_session: AsyncSession, customer_user: User, admin_user: User, catalog, fake_paytr,
+    paytr_status, caplog,
+):
+    """ORD-20261221182122-32CC91: failed, failed, then collected, all as P1."""
+    normal_v, _ = catalog
+    before = await _stock(db_session, normal_v)
+    order, page = await _opened(client, customer_user, normal_v, qty=2)
+    oid = page["merchant_oid"]
+    paytr_status[oid] = {"status": "success", "auth_code": "659306"}
+    for _try in range(2):
+        await _notify(client, oid, "failed", 0, failed_reason_code="0", failed_reason_msg="3D Secure tamamlanmadı")
+        # Released once, not once per try.
+        assert await _stock(db_session, normal_v) == before
+    assert (await db_session.get(Order, order["id"], populate_existing=True)).status == "PAYMENT_FAILED"
+
+    await _notify(client, oid, "success", 1000000, payment_amount="1000000")
+    paid = await db_session.get(Order, order["id"], populate_existing=True)
+    assert paid.status == "APPROVED" and paid.paid_at is not None and paid.recovered_at is not None
+    assert "ödenmiş olarak geri alındı" in paid.internal_note and "KRİTİK" not in paid.internal_note
+    assert await _stock(db_session, normal_v) == before - 2
+    tx = await _tx(db_session, oid)
+    assert (tx.status, tx.total_amount, tx.failed_reason_msg) == (PaymentStatus.SUCCESS, Decimal("10000.00"), None)
+
+    # The bank's approval code reaches the order sheet, and the list.
+    assert tx.bank_auth_code == "659306"
+    sheet = (await client.get(f"/api/v1/admin/orders/{order['id']}", headers=auth_header(admin_user))).json()
+    assert sheet["bank_auth_code"] == "659306" and sheet["payment_failure"] is None
+
+    # Repeats, and a failure arriving late, change nothing.
+    note = paid.internal_note
+    await _notify(client, oid, "success", 1000000)
+    await _notify(client, oid, "failed", 0)
+    again = await db_session.get(Order, order["id"], populate_existing=True)
+    assert again.status == "APPROVED" and again.internal_note == note
+    assert await _stock(db_session, normal_v) == before - 2
+    assert await _placed_texts(db_session, order["id"]) == 1
+    for action in ("failed", "ignored_repeat_failed", "revived_from_failed", "ignored_duplicate_success",
+                   "ignored_failed_after_success"):
+        assert f'"action": "{action}"' in caplog.text
+    assert "hash" not in "".join(r.getMessage() for r in caplog.records if "PAYTR_CALLBACK" in r.getMessage())
+
+
+async def test_a_second_try_pays_even_when_the_goods_are_gone(
+    client: AsyncClient, db_session: AsyncSession, customer_user: User, admin_user: User, catalog, fake_paytr, caplog
+):
+    normal_v, _ = catalog
+    order, page = await _opened(client, customer_user, normal_v, qty=2)
+    await _notify(client, page["merchant_oid"], "failed", 0)
+    await _set_stock(db_session, normal_v, 1)  # one of the two sold meanwhile
+
+    await _notify(client, page["merchant_oid"], "success", 1000000)
+    paid = await db_session.get(Order, order["id"], populate_existing=True)
+    assert paid.status == "APPROVED" and paid.paid_at is not None
+    assert "KRİTİK — STOK KONTROLÜ" in paid.internal_note and "2 adet gerekli, stokta 1" in paid.internal_note
+    assert (await _tx(db_session, page["merchant_oid"])).status == PaymentStatus.SUCCESS
+    assert await _stock(db_session, normal_v) == 1  # not taken, never below zero
+    assert '"action": "revived_from_failed_stock_short"' in caplog.text
+
+    # Cancelled for want of goods: what was never taken is not put back.
+    resp = await client.post(
+        f"/api/v1/admin/orders/{order['id']}/cancel", headers=auth_header(admin_user), json={"reason": "Stok yok, iade"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert await _stock(db_session, normal_v) == 1
+
+
+async def test_a_late_failure_leaves_an_open_second_page_its_order(
+    client: AsyncClient, db_session: AsyncSession, customer_user: User, catalog, fake_paytr
+):
+    normal_v, _ = catalog
+    before = await _stock(db_session, normal_v)
+    order, first = await _opened(client, customer_user, normal_v)
+    second = (await client.post(
+        "/api/v1/payments/paytr/token", headers=auth_header(customer_user), json={"order_id": order["id"]}
+    )).json()
+    assert second["merchant_oid"].endswith("P2")
+
+    await _notify(client, first["merchant_oid"], "failed", 0)
+    assert (await db_session.get(Order, order["id"], populate_existing=True)).status == "AWAITING_PAYMENT"
+    assert await _stock(db_session, normal_v) == before - 1
+    # The last open page failing releases it…
+    await _notify(client, second["merchant_oid"], "failed", 0)
+    assert (await db_session.get(Order, order["id"], populate_existing=True)).status == "PAYMENT_FAILED"
+    assert await _stock(db_session, normal_v) == before
+    # …and either page may still turn out paid.
+    await _notify(client, second["merchant_oid"], "success", 500000)
+    assert (await db_session.get(Order, order["id"], populate_existing=True)).status == "APPROVED"
+    assert await _stock(db_session, normal_v) == before - 1
+
+
+async def test_a_payment_for_an_order_now_awaiting_a_transfer_is_flagged(
+    client: AsyncClient, db_session: AsyncSession, customer_user: User, admin_user: User, catalog, fake_paytr
+):
+    normal_v, _ = catalog
+    order, page = await _opened(client, customer_user, normal_v)
+    await _notify(client, page["merchant_oid"], "failed", 0)
+    resp = await client.post(f"/api/v1/admin/orders/{order['id']}/recover-to-transfer", headers=auth_header(admin_user))
+    assert resp.status_code == 200, resp.text
+    await _notify(client, page["merchant_oid"], "success", 500000)
+    kept = await db_session.get(Order, order["id"], populate_existing=True)
+    assert kept.status == "AWAITING_TRANSFER" and "tekrar ödeme istemeyin" in kept.internal_note
+    assert (await _tx(db_session, page["merchant_oid"])).status == PaymentStatus.SUCCESS
+
+
+async def test_a_success_about_another_amount_is_flagged_not_paid(
+    client: AsyncClient, db_session: AsyncSession, customer_user: User, catalog, fake_paytr, caplog
+):
+    normal_v, _ = catalog
+    order, page = await _opened(client, customer_user, normal_v)
+    await _notify(client, page["merchant_oid"], "failed", 0)
+    await _notify(client, page["merchant_oid"], "success", 500000, payment_amount="100")
+    kept = await db_session.get(Order, order["id"], populate_existing=True)
+    assert kept.status == "PAYMENT_FAILED" and kept.paid_at is None and "İNCELEME GEREKLİ" in kept.internal_note
+    assert "amount_mismatch_review" in caplog.text
+
+
+@pytest.mark.parametrize("statuses", [("failed", "success"), ("success", "failed"), ("success", "success")])
+async def test_two_notifications_at_once(
+    client: AsyncClient, db_session: AsyncSession, customer_user: User, catalog, fake_paytr, statuses
+):
+    """Each on its own connection: whichever is first, the order ends paid,
+    once, with its stock taken once."""
+    normal_v, _ = catalog
+    before = await _stock(db_session, normal_v)
+    order, page = await _opened(client, customer_user, normal_v)
+    with own_sessions(db_session):
+        await asyncio.gather(*(
+            _notify(client, page["merchant_oid"], s, 500000 if s == "success" else 0) for s in statuses
+        ))
+    paid = await db_session.get(Order, order["id"], populate_existing=True)
+    assert paid.status == "APPROVED" and paid.paid_at is not None
+    assert (await _tx(db_session, page["merchant_oid"])).status == PaymentStatus.SUCCESS
+    assert await _stock(db_session, normal_v) == before - 1
+    assert await _placed_texts(db_session, order["id"]) == 1
+
+
+async def test_an_unrecorded_notification_is_not_acknowledged(
+    client: AsyncClient, db_session: AsyncSession, customer_user: User, catalog, fake_paytr, monkeypatch, caplog
+):
+    """A database error answers no "OK", so PayTR sends it again."""
+    normal_v, _ = catalog
+    _order, page = await _opened(client, customer_user, normal_v)
+
+    async def broken(*_a, **_k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(order_lifecycle, "mark_paid", broken)
+    with pytest.raises(RuntimeError):
+        await client.post("/api/v1/payments/paytr/callback", data=_notification(page["merchant_oid"], "success", 500000))
+    await db_session.rollback()
+    assert "error_not_recorded" in caplog.text
+    assert (await _tx(db_session, page["merchant_oid"])).status == PaymentStatus.PENDING
 
 
 # ── "Ödeme başarısız" badge: new failures until an admin sees the tab ────────

@@ -276,6 +276,8 @@ class AdminOrderListItem(BaseModel):
     items: list[AdminOrderItemDetail] = []
     # Only on a PAYMENT_FAILED order.
     payment_failure: PaymentFailureRead | None = None
+    # "Banka Onay Kodu": of the card payment PayTR collected for it.
+    bank_auth_code: str | None = None
     # When an admin (the first to look) saw it on the "Ödeme başarısız" tab;
     # None while no one has. Shared by the team: the badge reads the next one.
     payment_failed_seen_at: datetime | None = None

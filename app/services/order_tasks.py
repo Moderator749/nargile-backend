@@ -51,6 +51,9 @@ async def cancel_expired_pending_orders(db: AsyncSession) -> int:
             )
         )
         .options(selectinload(Order.items))
+        # Not one PayTR's notification is marking paid at this very moment:
+        # a locked order is left for the next run.
+        .with_for_update(of=Order, skip_locked=True)
     )
     expired_orders = result.scalars().all()
 

@@ -244,11 +244,24 @@ async def revert_recovery(db: AsyncSession, order: Order) -> None:
     await db.flush()
 
 
-async def _take_stock_again(db: AsyncSession, order: Order) -> None:
+async def recover_paid(db: AsyncSession, order: Order, now: datetime) -> str:
+    """A failed card order PayTR did collect for: back as paid, whatever the
+    stock says, since the money is in. Each line whose goods have been sold
+    since takes nothing (`stock_warehouse` None, so a later cancellation puts
+    nothing back for it); those lines are named in the answer, "" when every
+    line was covered. `order.items` must be loaded."""
+    short = await _take_stock_again(db, order, short_ok=True)
+    order.recovered_at = now
+    await mark_paid(db, order, now)
+    return "; ".join(short)
+
+
+async def _take_stock_again(db: AsyncSession, order: Order, *, short_ok: bool = False) -> list[str]:
     """The goods of an order that came to nothing, taken out of stock again,
     under the same lock as checkout. When any line's goods have been sold
     since, StockShortage names every such line, and the caller rolls back
-    whatever the lines before it took."""
+    whatever the lines before it took — or, with `short_ok`, those lines are
+    left out of stock (never below zero) and named in the answer."""
     short: list[str] = []
     for item in order.items:
         # A request, or a branch's / test account's order, never took stock.
@@ -264,12 +277,14 @@ async def _take_stock_again(db: AsyncSession, order: Order) -> None:
         available = stock_on_hand(rows)
         if available < item.quantity:
             short.append(f"{await _line_name(db, item.variant_id)}: {item.quantity} adet gerekli, stokta {available}")
+            item.stock_warehouse = None
             continue
         rows[0].quantity -= item.quantity
         item.stock_warehouse = CENTRAL_STOCK
         stock_alerts.note_stock_change(db, item.variant_id, available, available - item.quantity)
-    if short:
+    if short and not short_ok:
         raise StockShortage("; ".join(short))
+    return short
 
 
 async def _line_name(db: AsyncSession, variant_id) -> str:
@@ -288,11 +303,16 @@ async def _line_name(db: AsyncSession, variant_id) -> str:
 async def _put_back(db: AsyncSession, order: Order) -> None:
     """Every line's goods back to the central pool."""
     for item in order.items:
-        # A request, and a branch's or test account's order ("Şube / Test"),
-        # took nothing out of stock, so put nothing back. Every other line goes
+        # A request, a branch's or test account's order ("Şube / Test"), and a
+        # line paid for when its goods were gone (`recover_paid`) took nothing
+        # out of stock, so put nothing back. Every other line goes
         # back to the central pool — one taken from a since-retired segment
         # quota included, as the shop now has a single stock.
-        if item.stock_warehouse is None and (order.is_quote or order.exclude_from_stock_and_reports):
+        # (Every line a recovery did take says from where, so None after one is
+        # a line that took nothing.)
+        if item.stock_warehouse is None and (
+            order.is_quote or order.exclude_from_stock_and_reports or order.recovered_at is not None
+        ):
             continue
         # Locked like checkout's read, so a sale at the same moment cannot
         # overwrite what is put back.

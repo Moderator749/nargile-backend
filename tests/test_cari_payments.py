@@ -16,6 +16,7 @@ Covers:
   admin-only
 """
 
+import asyncio
 import csv
 import io
 import uuid
@@ -34,7 +35,7 @@ from app.models.order import Order
 from app.models.user import CustomerSegment, SegmentType, User, UserRole
 from app.services import cari_payments as cari
 from app.services.paytr_service import PaytrCredentials, PaytrError, notification_hash, token_form, token_hash
-from tests.conftest import auth_header
+from tests.conftest import auth_header, own_sessions
 
 CREDS = PaytrCredentials("100000", "test-merchant-key", "test-merchant-salt")
 
@@ -320,9 +321,54 @@ async def test_a_failure_is_recorded_with_its_reason(client, db_session, toptan,
     assert (await _post_callback(client, form)).text == "OK"
     row = await _row(db_session, body["reference_code"])
     assert row.status == "failed" and row.failure_reason == "Yetersiz bakiye (kod 2)" and row.paid_at is None
-    # A late "success" for a page PayTR already called failed is not applied twice.
-    assert (await _post_callback(client, _callback_form(body["merchant_oid"], "success", "125050"))).text == "OK"
-    assert (await _row(db_session, body["reference_code"])).status == "failed"
+    # The same page failing again changes nothing.
+    first = row.completed_at
+    assert (await _post_callback(client, {**form, "failed_reason_msg": "başka"})).text == "OK"
+    row = await _row(db_session, body["reference_code"])
+    assert row.status == "failed" and row.completed_at == first and row.failure_reason == "Yetersiz bakiye (kod 2)"
+
+
+async def test_a_second_try_on_the_same_page_pays(client, db_session, toptan, fake_paytr, caplog):
+    """PayTR lets the customer try again under the same reference."""
+    body = (await _initiate(client, toptan)).json()
+    oid = body["merchant_oid"]
+    await _post_callback(client, _callback_form(oid, "failed", "0", failed_reason_code="0", failed_reason_msg="3D"))
+    success = _callback_form(oid, "success", "125050", payment_amount="125050")
+    assert (await _post_callback(client, success)).text == "OK"
+    row = await _row(db_session, body["reference_code"])
+    assert row.status == "paid" and row.paid_at is not None and row.failure_reason is None
+    assert row.collected_amount == Decimal("1250.50")
+    assert '"action": "revived_from_failed"' in caplog.text
+
+    paid_at = row.paid_at
+    assert (await _post_callback(client, success)).text == "OK"
+    assert (await _post_callback(client, _callback_form(oid, "failed", "0"))).text == "OK"
+    row = await _row(db_session, body["reference_code"])
+    assert row.status == "paid" and row.paid_at == paid_at
+    assert "ignored_duplicate_success" in caplog.text and "ignored_failed_after_success" in caplog.text
+
+
+async def test_a_second_try_with_another_amount_is_for_a_person(client, db_session, toptan, fake_paytr):
+    body = (await _initiate(client, toptan)).json()
+    oid = body["merchant_oid"]
+    await _post_callback(client, _callback_form(oid, "failed", "0"))
+    assert (await _post_callback(client, _callback_form(oid, "success", "100"))).text == "OK"
+    row = await _row(db_session, body["reference_code"])
+    assert row.status == "failed" and row.paid_at is None and "elle kontrol" in row.failure_reason
+
+
+async def test_two_cari_notifications_at_once(client, db_session, toptan, fake_paytr):
+    body = (await _initiate(client, toptan)).json()
+    oid = body["merchant_oid"]
+    with own_sessions(db_session):
+        answers = await asyncio.gather(
+            _post_callback(client, _callback_form(oid, "failed", "0")),
+            _post_callback(client, _callback_form(oid, "success", "125050")),
+            _post_callback(client, _callback_form(oid, "success", "125050")),
+        )
+    assert [a.text for a in answers] == ["OK"] * 3
+    row = await _row(db_session, body["reference_code"])
+    assert row.status == "paid" and row.paid_at is not None
 
 
 async def test_a_different_amount_is_not_paid(client, db_session, toptan, fake_paytr):

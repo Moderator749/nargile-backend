@@ -8,6 +8,7 @@ Each test gets a fresh engine + session to avoid asyncio event loop conflicts.
 """
 
 import asyncio
+from contextlib import contextmanager
 import os
 import subprocess
 import sys
@@ -204,6 +205,21 @@ async def db_session():
     await engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def paytr_status(monkeypatch):
+    """PayTR's status query (the bank's approval code), never asked for real:
+    what it answers per merchant_oid; a test adds its own."""
+    from app.api.v1 import payments
+
+    answers: dict[str, dict] = {}
+
+    async def fake(creds, oid):
+        return answers.get(oid, {"status": "error", "err_no": "004"})
+
+    monkeypatch.setattr(payments, "query_status", fake)
+    return answers
+
+
 @pytest.fixture
 async def client(db_session: AsyncSession):
     async def _override():
@@ -332,3 +348,21 @@ async def catalog(
 
     await db_session.commit()
     return normal_v, heavy_v
+
+
+@contextmanager
+def own_sessions(db_session: AsyncSession):
+    """Every request on its own session and connection, as in production, for
+    requests that run at the same time (`client` shares the test's one)."""
+    shared = app.dependency_overrides[get_db]
+    factory = async_sessionmaker(db_session.bind, class_=AsyncSession, expire_on_commit=False)
+
+    async def _own():
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = _own
+    try:
+        yield
+    finally:
+        app.dependency_overrides[get_db] = shared
