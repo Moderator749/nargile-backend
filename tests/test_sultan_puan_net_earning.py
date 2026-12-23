@@ -1,8 +1,9 @@
 """Sultan Puan is earned on the goods less the Sultan Puan spent on them.
 
 `wallet.earning_base` = max(0, goods' total − `points_discount`). The havale
-(5% / 7%) and ciro discounts do not reduce it, shipping is never part of it,
-and the band and the annual ceiling are judged on it.
+(5% / 7%) discount does not reduce it, shipping is never part of it, and the
+band and the annual ceiling are judged on it. An order that takes the ciro
+discount earns nothing at all (since 2026-12-23).
 
 Covers the owner's four examples (2026-12-02):
 1. ₺20,000 by havale, no points → base ₺20,000 → 2,000 points (not pushed under the band by the 5%)
@@ -206,17 +207,19 @@ async def test_points_under_the_band_count_toward_the_bonus_which_the_next_order
     assert await _approved(client, admin_user, nxt["id"]) == 1000
 
 
-async def test_the_ciro_discount_does_not_reduce_it_either(
+async def test_the_ciro_discount_takes_the_place_of_the_points(
     client: AsyncClient, db_session: AsyncSession, admin_user: User, customer_user: User, catalog
 ):
-    """₺30,000 with 3,000 points: ₺27,000 base (its 5% ciro discount not off) → 2,700."""
+    """₺30,000 with 3,000 points: the 5% ciro discount, the points spent, and none
+    earned (since 2026-12-23; until then 2,700 on the ₺27,000 left)."""
     normal_v, _ = catalog
     await _give_points(db_session, customer_user, 3000)
     quote = await _quote(client, customer_user, normal_v, qty=6, points=3000)
     assert Decimal(quote["volume_discount_amount"]) == Decimal("1500.00")
-    assert quote["loyalty_points_to_earn"] == 2700
+    assert Decimal(quote["points_discount"]) == Decimal("3000.00")
+    assert quote["loyalty_points_to_earn"] == 0
     order = await _order(client, customer_user, normal_v, qty=6, points=3000)
-    assert await _approved(client, admin_user, order["id"]) == 2700
+    assert await _approved(client, admin_user, order["id"]) == 0
 
 
 # ── Cancellation, return, double award ───────────────────────────────────────

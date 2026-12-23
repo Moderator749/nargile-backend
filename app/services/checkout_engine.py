@@ -25,7 +25,9 @@ once per cart (see ``app.services.store_parameters``):
 - Sultan Puan: granted when an order is paid (see app.services.wallet), by
   the loyalty parameters — retail only, and only while the program is on; on
   the "Sultan Puan Kazandırır" lines less their share of the points spent
-  (Order.points_base, since 2026-12-18)
+  (Order.points_base, since 2026-12-18). An order that takes the volume
+  discount earns none and does not count toward the annual bonus: one or the
+  other (since 2026-12-23). Points already in the wallet may still be spent on it
 - Sultan Puan redemption: 1 point = `conversion_rate` TRY (₺1.00 by default),
   capped at what the "Sultan Puan ile Alınabilir" lines come to after the ciro
   and havale discounts — retail only, and only while it is on
@@ -551,15 +553,21 @@ class CheckoutEngine:
         ).quantize(Decimal("0.01"))
         # Earned on the "Sultan Puan Kazandırır" lines less their share of the
         # points spent (`points_base`, which the order keeps for
-        # `wallet.earning_base`): the havale and ciro discounts do not reduce
+        # `wallet.earning_base`): the havale discount does not reduce
         # it; never shipping. Every switch on: the goods less the points spent.
+        # A cart that takes the ciro discount earns nothing (0 keeps it out of
+        # both the band and the annual bonus): the discount is in its place.
         earn_lines = [i for i in items if i.earns_points]
         points_share = (
             points_discount * sum((spend_net[id(i)] for i in earn_lines if id(i) in spend_net), Decimal("0")) / spend_total
             if points_discount > 0 and spend_total > 0
             else Decimal("0")
         )
-        points_base = net_paid(sum((i.line_total for i in earn_lines), Decimal("0.00")), points_share)
+        points_base = (
+            Decimal("0.00")
+            if volume_amount > 0
+            else net_paid(sum((i.line_total for i in earn_lines), Decimal("0.00")), points_share)
+        )
         loyalty_points = self.calculate_loyalty_earnings(points_base, params.loyalty) if loyalty else 0
 
         return CartResult(

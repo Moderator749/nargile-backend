@@ -282,7 +282,8 @@ class Order(Base):
     )
     # What the order earns Sultan Puan on, fixed at checkout (2026-12-18): the
     # lines whose product has "Sultan Puan Kazandırır" on (the Fırsat block's
-    # at the deal price), less their share of the points spent. Null on older
+    # at the deal price), less their share of the points spent; 0 on an order
+    # that took the ciro discount (since 2026-12-23). Null on older
     # orders, which earn on `total_amount - points_discount` (wallet.earning_base).
     points_base: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     # The unpaid havale/EFT reminders sent (app.services.transfer_reminders):

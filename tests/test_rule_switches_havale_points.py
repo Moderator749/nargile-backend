@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import delete, select
 
@@ -24,7 +25,7 @@ from app.models.loyalty import LoyaltyLedger, TransactionType
 from app.models.order import Order
 from app.models.promotion import FlashSale
 from app.models.user import SegmentType, User
-from app.services.wallet import earning_base
+from app.services.wallet import earning_base, milestone_progress
 from tests.conftest import ADDRESS, CONSENTS, auth_header
 
 
@@ -200,6 +201,68 @@ async def test_the_order_keeps_its_points_base(client, db_session, customer_user
     order = await db_session.scalar(select(Order).where(Order.id == uuid.UUID(resp.json()["id"])))
     assert order.points_base == D("21000.00")
     assert earning_base(order) == D("21000.00")
+
+
+# ── The ciro discount or Sultan Puan, never both (2026-12-23) ────────────────
+
+
+@pytest.mark.parametrize(
+    ("goods", "points", "volume"),
+    [
+        # Before: 29,000 after the points, so 2,900 earned on top of the 5%.
+        (32, 3000, "1600.00"),
+        # Before: 27,000 after the points, so 2,700 on top of the 8%.
+        (52, 25000, "4160.00"),
+        # Before: 19,000 after the points, counted toward the annual bonus.
+        (31, 12000, "1550.00"),
+    ],
+)
+async def test_a_cart_with_the_ciro_discount_earns_nothing_but_spends_points(
+    client, db_session, admin_user, customer_user, segments, goods, points, volume
+):
+    await _credit(db_session, customer_user, points)
+    _, v = await _make(db_session, segments, "1000.00")
+    quote = await _quote(client, customer_user, (v, goods), method="CREDIT_CARD", points=points)
+    assert D(quote["volume_discount_amount"]) == D(volume)
+    assert D(quote["points_discount"]) == D(points)  # points already earned are still spent
+    assert (D(quote["points_base"]), quote["loyalty_points_to_earn"]) == (D("0.00"), 0)
+
+    # And so once the order is paid: no Sultan Puan, nothing toward the Kumbara.
+    resp = await client.post(
+        "/api/v1/orders/checkout", headers=auth_header(customer_user),
+        json={**CONSENTS, "payment_method": "BANK_TRANSFER", "shipping_address": ADDRESS, "points_to_redeem": points,
+              "items": [{"variant_id": str(v.id), "quantity": goods}]},
+    )
+    assert resp.status_code == 201, resp.text
+    approved = await client.post(f"/api/v1/admin/orders/{resp.json()['id']}/approve", headers=auth_header(admin_user))
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["loyalty_points_awarded"] == 0
+    order = await db_session.scalar(select(Order).where(Order.id == uuid.UUID(resp.json()["id"])))
+    assert order.points_base == D("0.00")
+    assert (await milestone_progress(db_session, customer_user.id)).spent == D("0.00")
+
+
+async def test_lines_that_earn_nothing_do_not_bring_a_ciro_cart_back_into_the_band(
+    client, db_session, customer_user, segments
+):
+    _, earns = await _make(db_session, segments, "1000.00")
+    _, silent = await _make(db_session, segments, "1000.00", gives_points=False)
+    # 25,000 earning + 10,000 not = 35,000: 5% off. Before: 2,500 points as well.
+    quote = await _quote(client, customer_user, (earns, 25), (silent, 10), method="CREDIT_CARD")
+    assert D(quote["volume_discount_amount"]) == D("1750.00")
+    assert (D(quote["points_base"]), quote["loyalty_points_to_earn"]) == (D("0.00"), 0)
+
+
+async def test_without_the_ciro_discount_a_cart_earns_as_before(client, db_session, customer_user, segments):
+    _, v = await _make(db_session, segments, "1000.00")
+    _, no_ciro = await _make(db_session, segments, "1000.00", has_volume_discount=False)
+    # One lira step under the first tier: the band as ever.
+    quote = await _quote(client, customer_user, (v, 29), method="CREDIT_CARD")
+    assert (D(quote["volume_discount_amount"]), quote["loyalty_points_to_earn"]) == (D("0.00"), 2900)
+    # 32,000 in all but only 20,000 of ciro lines: no discount, so nothing is
+    # zeroed (32,000 is over the band, and earns none by the band alone).
+    quote = await _quote(client, customer_user, (v, 20), (no_ciro, 12), method="CREDIT_CARD")
+    assert (D(quote["volume_discount_amount"]), D(quote["points_base"])) == (D("0.00"), D("32000.00"))
 
 
 def test_an_order_from_before_earns_as_it_always_did():

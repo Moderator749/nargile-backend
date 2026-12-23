@@ -43,7 +43,7 @@ def points_for(subtotal: Decimal, loyalty: LoyaltyParameters = DEFAULT_LOYALTY) 
 
 def net_paid(goods: Decimal, points_discount: Decimal) -> Decimal:
     """What Sultan Puan is earned on: the goods' total less the Sultan Puan
-    spent on them, in TRY. The havale and ciro discounts do not reduce it, and
+    spent on them, in TRY. The havale discount does not reduce it, and
     shipping is never part of it; never below zero."""
     return max((goods - points_discount).quantize(Decimal("0.01")), ZERO)
 
@@ -61,6 +61,7 @@ def earning_base(order: Order) -> Decimal:
     Since 2026-12-18 checkout fixes it on the order (`points_base`): only the
     lines whose product has "Sultan Puan Kazandırır" on count, less their share
     of the points spent. Orders from before then have none and earn as above.
+    Since 2026-12-23 it is 0 on an order that took the ciro discount.
     """
     fixed = getattr(order, "points_base", None)
     if fixed is not None:
@@ -234,8 +235,9 @@ async def award_for_paid_order(db: AsyncSession, order: Order, now: datetime) ->
     is switched off; the standard award for an order inside the band; and the
     annual bonus when this order brings the rolling spend to the target. Both
     go by `earning_base`, the goods less the points spent: spending Sultan
-    Puan does not stop an order from earning, and a havale or ciro discount
-    does not reduce it.
+    Puan does not stop an order from earning, and a havale discount does not
+    reduce it. An order that took the ciro discount has a base of 0: it earns
+    neither.
 
     Points belong to the Perakende price list, Bireysel or Kurumsal; a Kafe,
     Toptan or Bayi account earns none — see ``app.services.perks.loyalty_perks``. Loading the buyer here rather than taking it as an
