@@ -366,7 +366,7 @@ async def test_yedek_cam_finds_the_bottles_and_still_the_glass_parts(client: Asy
         ("şişe lastiği", ["contalar"]), ("lüle lastiği", ["contalar"]), ("plastik", []), ("plastik sipsi", []),
         ("nargile kafası", ["luleler"]), ("başlık", ["luleler"]), ("marpuç başlığı", []),
         ("köz makinesi", ["elektrikli-ocaklar", "gazli-ocaklar"]), ("kömür yakıcı", ["elektrikli-ocaklar", "gazli-ocaklar"]),
-        ("köz ocağı", ["elektrikli-ocaklar", "gazli-ocaklar"]),
+        ("köz ocağı", ["elektrikli-ocaklar", "gazli-ocaklar"]), ("köz makinası", ["elektrikli-ocaklar", "gazli-ocaklar"]),
         ("köz maşası", ["koz-masalari"]), ("kömür maşası", ["koz-masalari"]), ("nargile maşası", ["koz-masalari"]),
         ("masa", []), ("maşa", []), ("masa üstü", []),
         ("mr wood", []), ("darkside", []), ("lüle", []), ("kafatası", []),
@@ -521,3 +521,141 @@ async def test_a_search_for_a_retired_product_lists_its_brand(client: AsyncClien
         await db_session.execute(delete(Product).where(Product.id.in_([live.id, retired.id])))
         await db_session.execute(delete(Brand).where(Brand.id == brand.id))
         await db_session.commit()
+
+
+@pytest.fixture
+async def word_shop(db_session: AsyncSession):
+    """A few products named as the shop names them, in an own suffix's corner."""
+    s = uuid.uuid4().hex[:6]
+    sets = Category(name=f"Çelik Nargile Takımları {s}", slug=f"celik-takimlar-{s}")
+    bowls = Category(name=f"Nargile Lüleleri {s}", slug=f"nargile-luleleri-{s}")
+    db_session.add_all([sets, bowls])
+    await db_session.flush()
+    rows = {
+        "apollo": dict(name=f"Apollo 13 Çelik Nargile Takımı {s}"),
+        "plain": dict(name=f"Zümrüt Çelik Takım {s}"),
+        "filed": dict(name=f"Bad Boys Gold {s}", category_id=sets.id),
+        "tongs": dict(name=f"Çelik Nargile Maşası {s}"),
+        "alu": dict(name=f"Alüminyum Nargile Takımı {s}"),
+        "mini": dict(name=f"Blade Hookah M2 Mini Nargile Takımı - Bronze {s}"),
+        "maxi": dict(name=f"Blade Hookah M20 Max Nargile Takımı {s}"),
+        "doll": dict(name=f"Doll - Kırmızı {s}", brand="Alpha", category_id=bowls.id),
+        "vandal": dict(name=f"Alpha Hookah X Vandal {s}"),
+        "shield": dict(name=f"Nargile Rüzgarlığı {s}"),
+    }
+    products = {key: Product(base_code=f"KS-{key}-{s}", tags=[], **row) for key, row in rows.items()}
+    db_session.add_all(products.values())
+    await db_session.commit()
+    yield products, s
+
+    await db_session.execute(delete(Product).where(Product.id.in_([p.id for p in products.values()])))
+    await db_session.execute(delete(Category).where(Category.id.in_([sets.id, bowls.id])))
+    await db_session.commit()
+
+
+async def _found(client: AsyncClient, shop, q: str) -> set[str]:
+    """Which of the shop's products a storefront search lists."""
+    products, _ = shop
+    ids = await _ids(client, q=q)
+    return {key for key, product in products.items() if str(product.id) in ids}
+
+
+@pytest.mark.parametrize(
+    "q",
+    ["Çelik takım", "çelik takım", "CELIK TAKIM", "ÇELİK TAKIM", "celik takim", "takım çelik", "çelik  takım", "takım, çelik",
+     "(çelik) takım", "çelik takım çelik"],
+)
+async def test_words_are_found_apart_in_any_order_and_case(client: AsyncClient, word_shop, q):
+    """Every word, not the two as one piece: in the name, or in the name of the category."""
+    _, s = word_shop
+    assert await _found(client, word_shop, f"{q} {s}") == {"apollo", "plain", "filed"}
+
+
+@pytest.mark.parametrize("q", ["blade mini", "Blade Mini", "mini blade", "BLADE MİNİ", "blade hookah mini takım"])
+async def test_a_word_between_two_others_does_not_hide_a_product(client: AsyncClient, word_shop, q):
+    _, s = word_shop
+    assert await _found(client, word_shop, f"{q} {s}") == {"mini"}
+
+
+async def test_the_words_may_stand_in_the_brand_the_code_or_the_category(client: AsyncClient, word_shop):
+    _, s = word_shop
+    # Its brand, its category and its name each hold one.
+    assert await _found(client, word_shop, f"alpha lüle {s}") == {"doll"}
+    assert await _found(client, word_shop, f"kırmızı alpha lüle {s}") == {"doll"}
+    assert await _found(client, word_shop, f"ks-doll-{s} alpha") == {"doll"}
+    # A word nothing holds: nothing, rather than what the others find.
+    assert await _found(client, word_shop, f"alpha lüle tütün {s}") == set()
+
+
+async def test_a_short_word_stands_by_itself(client: AsyncClient, word_shop):
+    """"x" is a word of "Alpha Hookah X Vandal", not a letter of "Max"."""
+    _, s = word_shop
+    assert await _found(client, word_shop, f"x {s}") == {"vandal"}
+    assert await _found(client, word_shop, f"m2 blade {s}") == {"mini"}
+    # The last may still be being typed: "m2…" begins "M20" as well.
+    assert await _found(client, word_shop, f"{s} blade m2") == {"mini", "maxi"}
+
+
+@pytest.mark.parametrize("q", ["rüzgârlı", "RÜZGÂRLIĞI", "rüzgarlığı", "ruzgarligi"])
+async def test_a_circumflex_is_the_plain_letter(client: AsyncClient, word_shop, q):
+    """A phone corrects "rüzgar" to "rüzgâr"."""
+    _, s = word_shop
+    assert await _found(client, word_shop, f"{q} {s}") == {"shield"}
+
+
+async def test_the_name_as_typed_comes_before_its_words_and_those_before_the_shelf(client: AsyncClient, word_shop):
+    products, _ = word_shop
+    keys = {str(p.id): key for key, p in products.items()}
+    resp = await client.get("/api/v1/products/", params={"q": "çelik takım", "limit": 100})
+    # By name alone "Apollo", "Bad Boys", "Zümrüt" would be the order.
+    assert [keys[p["id"]] for p in resp.json() if p["id"] in keys] == ["plain", "apollo", "filed"]
+
+
+async def test_suggestions_and_the_summary_read_the_words_as_the_search_does(client: AsyncClient, word_shop):
+    products, s = word_shop
+    resp = await client.get("/api/v1/products/suggest", params={"q": f"takım çelik {s}"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["total"] == 3
+    assert {p["id"] for p in body["products"]} == {str(products[key].id) for key in ("apollo", "plain", "filed")}
+    assert [c["slug"] for c in body["categories"]] == [f"celik-takimlar-{s}"]
+    summary = await client.get("/api/v1/products/summary", params={"q": f"takım çelik {s}"})
+    assert summary.json()["total"] == 3
+
+
+async def test_the_words_are_read_in_the_pages_language_too(client: AsyncClient, db_session: AsyncSession, word_shop):
+    products, s = word_shop
+    products["tongs"].translations = {"en": {"name": f"Steel Hookah Tongs {s}"}, "ar": {"name": f"ملقط شيشة فولاذي {s}"}}
+    await db_session.commit()
+    tongs = str(products["tongs"].id)
+    assert await _ids(client, q=f"tongs steel {s}", lang="en") == {tongs}
+    assert await _ids(client, q=f"فولاذي ملقط {s}", lang="ar") == {tongs}
+    assert await _ids(client, q=f"tongs steel {s}") == set()
+
+
+async def test_the_admin_list_still_reads_the_text_as_one_piece(word_shop, db_session: AsyncSession):
+    """Its filter also picks what a bulk change touches: it does not widen."""
+    from sqlalchemy import select
+
+    from app.api.v1.products import apply_catalog_filters
+
+    products, s = word_shop
+
+    async def listed(q: str) -> set[str]:
+        ids = set((await db_session.scalars(apply_catalog_filters(select(Product.id), category=None, q=q))).all())
+        return {key for key, product in products.items() if product.id in ids}
+
+    assert await listed("çelik takım") == {"plain"}
+    assert await listed("çelik nargile takımı") == {"apollo"}
+    assert await listed(f"ks-doll-{s}") == {"doll"}
+
+
+@pytest.mark.parametrize(
+    ("q", "words"),
+    [("  MR.WOOD   Takımı -PRISMA ", ["mr.wood", "takimi", "prisma"]), ("Köz köz", ["köz"]), ("100%", ["100%"]), (" - ", []),
+     (" ".join(f"kelime{i}" for i in range(40)), [f"kelime{i}" for i in range(12)])],
+)
+def test_the_words_of_a_query(q, words):
+    from app.api.v1.products import _typed_words
+
+    assert _typed_words(q) == words

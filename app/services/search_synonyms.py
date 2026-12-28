@@ -60,9 +60,9 @@ SYNONYMS: tuple[Synonym, ...] = (
     # Maşası", on "Köz Maşaları"). Only with "maşa" after köz, kömür or
     # nargile, so a plain "masa" (folded, it is also a table) stays as it was.
     Synonym(_word(r"(?:koz(?:cu)?|komur|nargile) masa(?:si|lar|lari)?"), None, ("koz-masalari",)),
-    # "köz makinesi", "kömür yakıcı", "köz ocağı": the coal heaters.
+    # "köz makinesi" ("makinası"), "kömür yakıcı", "köz ocağı": the coal heaters.
     Synonym(
-        _word(r"(?:koz|komur) (?:makine(?:si)?|yakici|ocag(?:i)?|ocak)"),
+        _word(r"(?:koz|komur) (?:makin[ae](?:si)?|yakici|ocag(?:i)?|ocak)"),
         None,
         ("elektrikli-ocaklar", "gazli-ocaklar"),
     ),

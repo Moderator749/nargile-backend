@@ -84,8 +84,9 @@ def _folded(column):
 # Lower case with ş, ğ, ö, ü and ç kept ("MAŞA" → "maşa"), while the dotted
 # and dotless i stay one letter (İ, I, ı → i): "nargıle" is a slip for
 # "nargile", never a different word, and a capital I says nothing either way.
-_TR_UPPER = "İIıŞĞÜÖÇ"
-_TR_LOWER = "iiişğüöç"
+# A circumflex goes too: a phone corrects "rüzgarlık" to "rüzgârlık".
+_TR_UPPER = "İIıŞĞÜÖÇÂâÎîÛû"
+_TR_LOWER = "iiişğüöçaaiiuu"
 _TR_LOWERING = str.maketrans(_TR_UPPER, _TR_LOWER)
 #: Letters a phone without Turkish keys cannot type: whoever typed one meant it.
 _TR_MARKS = set("şğöüç")
@@ -99,22 +100,33 @@ def _lowered(column):
     return func.lower(func.translate(column, _TR_UPPER, _TR_LOWER))
 
 
+#: The punctuation a word is typed between ("-PRISMA", "(şişe dahil)", "takım,"): not part of it.
+_AROUND_WORD = "-–—.,;:!?&+*/|'\"’‘“”()[]"
+
+#: No search needs more words than a product's full name has; the rest of a longer one is not read.
+MAX_WORDS = 12
+
+
+def _typed_words(q: str) -> list[str]:
+    """The words of a query, lower case with their Turkish letters, once each;
+    empty for one of punctuation alone."""
+    words = (raw.strip(_AROUND_WORD) for raw in _lower_tr(q).split())
+    return list(dict.fromkeys(w for w in words if w))[:MAX_WORDS]
+
+
 def _marked_words(q: str) -> list[str]:
     """The words of a query typed with ş, ğ, ö, ü or ç ("maşa", "kömür"): those
     the search holds to as typed, so "maşa" is not "masa"."""
-    return [w for w in _lower_tr(q).split() if _TR_MARKS & set(w)]
+    return [w for w in _typed_words(q) if _TR_MARKS & set(w)]
 
 
-def exact_first(q: str):
-    """An ordering key: 0 for a product whose name holds the query exactly as
-    typed (Turkish letters and all), 1 for one found only folded or otherwise."""
-    pattern = f"%{_escape_like(_lower_tr(q.strip()))}%"
-    return case((_lowered(Product.name).like(pattern, escape="\\"), 0), else_=1)
+#: Between the fields a search reads as one text (_search_text): no name has a line break, and no query.
+_APART = "\n"
 
 
 def _squashed_col(column):
     """A column folded and stripped of spaces and punctuation ("Mr.Wood" → "mrwood"): search_synonyms.squashed."""
-    return func.regexp_replace(_folded(column), "[^0-9a-z]", "", "g")
+    return func.regexp_replace(_folded(column), f"[^0-9a-z{_APART}]", "", "g")
 
 
 #: A Turkish "SEO Açıklaması" on this many products on sale counts as boilerplate.
@@ -138,6 +150,88 @@ def _name_matches(column, folded_query: str):
 
 def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+#: A word this short ("x", "26") is looked for as a word of its own: half the names have it somewhere in them.
+SHORT_WORD = 2
+
+
+def _word_matches(column, word: str, *, last: bool = False):
+    """`column` holds this (folded) word of a query: anywhere in it, so "takim"
+    is found in "Takımı" and in "Takımları". A short one stands there as a word
+    of its own; the query's last, which may still be being typed, may also
+    begin one ("alpha x" finds "Alpha Hookah X Vandal", "çelik ta" the takımlar)."""
+    if len(word) > SHORT_WORD or not (word.isascii() and word.isalnum()):
+        return _name_matches(column, word)
+    return _folded(column).regexp_match(f"(?<![0-9a-z]){word}" + ("" if last else "(?![0-9a-z])"))
+
+
+def _name_columns(lang: str | None) -> list:
+    return [Product.name, *([Product.translations[lang]["name"].astext] if lang in ("en", "ar") else [])]
+
+
+def _search_text(lang: str | None):
+    """What a search reads of a product, as one text: its name, its name in the
+    page's language, its brand and its code, each apart from the next."""
+    return func.concat_ws(_APART, *_name_columns(lang), Product.brand, Product.base_code)
+
+
+def _every_word(words: list[str], text, shelves: list):
+    """Every (folded) word of a query, in any order: each in the product's own
+    text, or in the name of a category it is filed under, or — a word that
+    stands for a shelf (search_synonyms) — on that shelf (`shelves`, the
+    query's). "çelik takım" finds "Apollo 13 Çelik Nargile Takımı", "alpha
+    lüle" every Alpha bowl."""
+    clauses = []
+    for i, word in enumerate(words):
+        last = i == len(words) - 1
+        filed = select(Category.id).where(_word_matches(Category.name, word, last=last))
+        clauses.append(
+            or_(
+                _word_matches(text, word, last=last),
+                Product.id.in_(products_in(filed)),
+                *(shelves if synonym_categories(word) else []),
+            )
+        )
+    return and_(*clauses)
+
+
+def best_first(q: str, lang: str | None = None):
+    """An ordering key for what a search finds. 0: a name holding the query
+    exactly as typed, Turkish letters and all. For a query of several words, 1:
+    a code holding it ("na 17"), a name holding its words as typed, or, where a
+    word stands for a shelf ("oduman cam"), a product holding the other words.
+    2: a name holding the words folded. 3: found by its brand, category or shelf."""
+    typed = _typed_words(q)
+    words = [_fold_tr(w) for w in typed]
+    names = _name_columns(lang)
+    phrase = " ".join(typed) or _lower_tr(q.strip())
+
+    def holds(name, parts: list[str]):
+        return and_(*(_lowered(name).like(f"%{_escape_like(part)}%", escape="\\") for part in parts))
+
+    ranks = [(or_(*(holds(name, [phrase]) for name in names)), 0)]
+    if len(words) > 1:
+        others = [w for w in words if not synonym_categories(w)]
+        ranks.append(
+            (
+                or_(
+                    *(holds(name, typed) for name in names),
+                    _name_matches(Product.base_code, _fold_tr(phrase)),
+                    *(
+                        [and_(*(_word_matches(_search_text(lang), w) for w in others))]
+                        if 0 < len(others) < len(words)
+                        else []
+                    ),
+                ),
+                1,
+            )
+        )
+    if words:
+        ranks.append(
+            (or_(*(and_(*(_word_matches(name, w, last=w == words[-1]) for w in words)) for name in names)), 2)
+        )
+    return case(*ranks, else_=3)
 
 
 async def _brand_terms(db: AsyncSession) -> list[tuple[re.Pattern[str], str]]:
@@ -262,29 +356,25 @@ def apply_catalog_filters(
         # A brand's page (/<brand-slug>): its products, by the brand they belong to.
         stmt = stmt.where(Product.brand_id == select(Brand.id).where(Brand.slug == brand).scalar_subquery())
     if q and q.strip():
-        folded = _fold_tr(q.strip())
-        # A category's name finds what is filed under it: "lule" lists the Lüleler.
-        named = select(Category.id).where(_name_matches(Category.name, folded))
+        text = _search_text(lang)
+        # The storefront's search holds a query to its words, in any order
+        # ("çelik takım"); the admin's lists to the text as it stands.
+        words = [_fold_tr(w) for w in _typed_words(q)] if published_only else []
+        folded = " ".join(words) or _fold_tr(q.strip())
         # And a word the shop does not use, the category it means: "yedek cam"
         # lists the Nargile Şişeleri too (app.services.search_synonyms).
         also = synonym_categories(folded)
-        # One clause, used twice below: its CTE must be the same object, not two of one name.
         shelves = [Product.id.in_(products_in(synonym_subtree(also)))] if also else []
-        stmt = stmt.where(
-            or_(
-                *(
-                    _name_matches(col, folded)
-                    for col in (
-                        Product.name,
-                        Product.brand,
-                        Product.base_code,
-                        *([Product.translations[lang]["name"].astext] if lang in ("en", "ar") else []),
-                    )
-                ),
-                Product.id.in_(products_in(named)),
-                *shelves,
-            )
-        )
+        found = list(shelves)
+        if len(words) > 1:
+            found.append(_every_word(words, text, shelves))
+        # The query as one piece. Its words find all that this does, unless one
+        # is short: "x hoob" is "Xhoob" here, and there needs an "x" by itself.
+        if len(words) < 2 or any(len(word) <= SHORT_WORD for word in words):
+            # A category's name finds what is filed under it: "lule" lists the Lüleler.
+            named = select(Category.id).where(_name_matches(Category.name, folded))
+            found += [_name_matches(text, folded), Product.id.in_(products_in(named))]
+        stmt = stmt.where(or_(*found))
         # Folded, "maşa" and "masa" are one word, which keeps a phone without
         # Turkish keys finding the tongs by "masa". A word typed with a Turkish
         # letter was meant as typed: it must stand so in the product's name or
@@ -292,16 +382,9 @@ def apply_catalog_filters(
         # "maşa" lists the köz maşaları and not the masaüstü sets.
         for word in _marked_words(q):
             as_typed = f"%{_escape_like(word)}%"
+            typed_so = select(Category.id).where(_lowered(Category.name).like(as_typed, escape="\\"))
             stmt = stmt.where(
-                or_(
-                    _lowered(Product.name).like(as_typed, escape="\\"),
-                    _lowered(Product.brand).like(as_typed, escape="\\"),
-                    Product.id.in_(
-                        products_in(select(Category.id).where(_lowered(Category.name).like(as_typed, escape="\\")))
-                    ),
-                    *shelves,
-                    *([Product.translations[lang]["name"].astext.ilike(as_typed)] if lang in ("en", "ar") else []),
-                )
+                or_(_lowered(text).like(as_typed, escape="\\"), Product.id.in_(products_in(typed_so)), *shelves)
             )
     return stmt
 
@@ -473,8 +556,8 @@ async def list_products(
         stmt = stmt.where(Product.id.in_(ids))
     order = (Product.name, Product.id)
     if q and q.strip():
-        # A name holding the query exactly as typed comes before one found folded.
-        order = (exact_first(q), *order)
+        # A name holding the query as typed first, then its words, then what they mean.
+        order = (best_first(q, lang), *order)
     # In the catalog's own order ("Önerilen"), what nobody can buy goes last: a
     # colour of it in the central stock or not. "Yeni Gelenler" stays newest first.
     buyable = _buyable()
@@ -690,11 +773,13 @@ async def suggest(
         await db.execute(
             apply_catalog_filters(select(Product), category=None, q=q, published_only=True, lang=lang, access=access)
             .options(*_VARIANT_LOADS)
-            .order_by(buyable.desc(), exact_first(q), Product.name, Product.id)
+            .order_by(buyable.desc(), best_first(q, lang), Product.name, Product.id)
             .limit(SUGGESTED_PRODUCTS)
         )
     ).scalars().all()
-    folded = _fold_tr(q.strip())
+    typed = " ".join(_typed_words(q)) or _lower_tr(q.strip())
+    folded = _fold_tr(typed)
+    words = folded.split()
     categories = (
         await db.execute(
             select(Category)
@@ -703,6 +788,8 @@ async def suggest(
                 *([Category.id.notin_(access.category_ids)] if access.category_ids else []),
                 or_(
                     _name_matches(Category.name, folded),
+                    # Its words in any order: "çelik takım" suggests the Çelik Nargile Takımları.
+                    and_(*(_word_matches(Category.name, w, last=w == words[-1]) for w in words)),
                     # "yedek cam" suggests the Nargile Şişeleri (search_synonyms).
                     Category.slug.in_(synonym_categories(folded)),
                 ),
@@ -717,7 +804,7 @@ async def suggest(
             )
             # A name holding the query as typed first.
             .order_by(
-                case((_lowered(Category.name).like(f"%{_escape_like(_lower_tr(q.strip()))}%", escape="\\"), 0), else_=1),
+                case((_lowered(Category.name).like(f"%{_escape_like(typed)}%", escape="\\"), 0), else_=1),
                 Category.sort_order,
                 Category.name,
             )
