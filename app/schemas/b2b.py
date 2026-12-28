@@ -74,6 +74,24 @@ class PeriodTotals(BaseModel):
     transfer_total: Decimal
 
 
+class GroupSalesRow(BaseModel):
+    group: SegmentType | Literal["TOTAL"]
+    label: str
+    order_count: int
+    net_total: Decimal
+
+
+class GroupSales(BaseModel):
+    """"Müşteri Grubu Bazlı Satış Özeti": each period's five rows, always all of
+    them and in this order: Bayi, Toptan, Kafe, Perakende and Toplam. Toplam is
+    the four added up, and equals the period's own order_count and order_total."""
+
+    daily: list[GroupSalesRow]
+    weekly: list[GroupSalesRow]
+    monthly: list[GroupSalesRow]
+    yearly: list[GroupSalesRow]
+
+
 class DashboardRead(BaseModel):
     """Genel Bakış. Money figures are paid orders only (APPROVED/SHIPPED), by the
     date they were paid, in Turkey time; amounts are what the customer paid."""
@@ -87,3 +105,4 @@ class DashboardRead(BaseModel):
     weekly: PeriodTotals  # Monday 00:00 of this week
     monthly: PeriodTotals  # the 1st of this month
     yearly: PeriodTotals  # 1 January this year
+    group_sales: GroupSales  # the same sales, by customer group
