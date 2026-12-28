@@ -23,21 +23,29 @@ panel never sees the token, and a panel admin needs no second password.
   (/yonetim) with no second password. Signed with a key derived from
   ``AROMA_KIOSK_TOKEN`` (HMAC-SHA256 over ``v1\\n<user>\\n<ts>\\n<nonce>``); the
   kiosk accepts it for 60 seconds and only once (the nonce is recorded).
+
+"Tedarik Listesi" — supply lists in whole boxes, with no price anywhere:
+
+- ``GET  /admin/aroma-kiosk/supply``: channels (which brands are ordered together), drafts.
+- ``PUT  /admin/aroma-kiosk/supply/channels``: names, order and brands of every channel.
+- ``PUT  /admin/aroma-kiosk/supply/drafts/{channel}``: a channel's one draft.
+- ``POST /admin/aroma-kiosk/supply/orders``: number a list (``TDR-…``) and close it.
+- ``GET  /admin/aroma-kiosk/supply/orders`` and ``…/orders/{id}``: past lists.
 """
 
 import hashlib
 import hmac
 import secrets
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 
 import httpx
 import re
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import get_current_admin_user
 from app.core.config import settings
@@ -266,6 +274,82 @@ async def save_batch(body: BatchIn) -> Any:
     if not (body.stock or body.prices or body.tiers or body.rules):
         raise HTTPException(status_code=422, detail="Kaydedilecek değişiklik yok.")
     return await _call("POST", "/batch", body.model_dump(mode="json"))
+
+
+# ── Tedarik Listesi: supply lists in boxes ──────────────────────────────────
+#
+# No price field exists here and an unknown one is refused, so none can pass. The
+# kiosk checks the rest (which brands a channel has, price wording in the notes).
+
+Id = Annotated[int, Field(strict=True, ge=1)]
+Boxes = Annotated[int, Field(strict=True, ge=0, le=999)]     # whole boxes: -1, 2.5, 2.0 and "2" are refused, not rounded
+
+
+class SupplyItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    aroma_id: Id
+    boxes_25g: Boxes = 0
+    boxes_50g: Boxes = 0
+    boxes_250g: Boxes = 0
+    row_note: str = Field(default="", max_length=80)
+
+
+class SupplyList(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note: str = Field(default="", max_length=300)
+    items: list[SupplyItem] = Field(default_factory=list, max_length=2000)
+    base: int | None = None                # the draft the admin was editing; the kiosk answers 409 if it changed since
+
+
+class SupplyOrder(SupplyList):
+    channel_id: Id
+
+
+class SupplyChannel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: Id | None = None                   # None = a new channel
+    name: str = Field(min_length=1, max_length=40)
+    brand_ids: list[Id] = Field(default_factory=list, max_length=200)
+
+
+class SupplyChannels(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    channels: list[SupplyChannel] = Field(max_length=50)
+    remove: list[Id] = Field(default_factory=list, max_length=50)
+
+
+@router.get("/supply")
+async def supply() -> Any:
+    return await _call("GET", "/supply")
+
+
+@router.put("/supply/channels")
+async def supply_channels(body: SupplyChannels) -> Any:
+    return await _call("PUT", "/supply/channels", body.model_dump())
+
+
+@router.put("/supply/drafts/{channel_id}")
+async def supply_draft(channel_id: int, body: SupplyList) -> Any:
+    return await _call("PUT", f"/supply/drafts/{channel_id}", body.model_dump())
+
+
+@router.post("/supply/orders")
+async def supply_finalize(body: SupplyOrder) -> Any:
+    return await _call("POST", "/supply/orders", body.model_dump())
+
+
+@router.get("/supply/orders")
+async def supply_orders(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)) -> Any:
+    return await _call("GET", f"/supply/orders?offset={offset}&limit={limit}")
+
+
+@router.get("/supply/orders/{order_id}")
+async def supply_order(order_id: int) -> Any:
+    return await _call("GET", f"/supply/orders/{order_id}")
 
 
 # ── SSO into the kiosk's own panel ───────────────────────────────────────────

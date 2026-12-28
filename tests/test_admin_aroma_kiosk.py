@@ -63,6 +63,11 @@ def kiosk(monkeypatch):
             return httpx.Response(200, json={"updated": 63, **json.loads(request.content)})
         if path == "/api/admin/stock/bulk":
             return httpx.Response(200, json={"updated": 3, **json.loads(request.content)})
+        if path.startswith("/api/admin/supply"):
+            body = json.loads(request.content) if request.content else None
+            if body and body.get("base") == 1:
+                return httpx.Response(409, json={"detail": {"error": "draft_changed", "draft": None}})
+            return httpx.Response(200, json={"echo": body})
         return httpx.Response(404, json={"detail": "Not Found"})
 
     monkeypatch.setattr(settings, "AROMA_KIOSK_URL", "http://127.0.0.1:8130")
@@ -314,3 +319,61 @@ async def test_rule_manual_final_prices_pass_through_and_are_validated(client: A
         r = await client.post(f"{URL}/batch", json={"rules": [{"brand_id": 1, "size": 25, "rule": {**rule, **bad}}]}, headers=h)
         assert r.status_code == 422, bad
     assert len(kiosk) == calls
+
+
+# ── Tedarik Listesi: supply lists in boxes, never a price ────────────────────
+
+SUPPLY_ROUTES = [
+    ("GET", "/supply", None), ("GET", "/supply/orders", None), ("GET", "/supply/orders/3", None),
+    ("PUT", "/supply/channels", {"channels": [{"id": 1, "name": "Adalya", "brand_ids": [1]}]}),
+    ("PUT", "/supply/drafts/1", {"items": [{"aroma_id": 7, "boxes_25g": 1}]}),
+    ("POST", "/supply/orders", {"channel_id": 1, "items": [{"aroma_id": 7, "boxes_25g": 1}]}),
+]
+
+
+@pytest.mark.parametrize("method, path, body", SUPPLY_ROUTES)
+async def test_supply_is_admin_only(client: AsyncClient, customer_user: User, kiosk, method, path, body):
+    assert (await client.request(method, URL + path, json=body)).status_code in (401, 403)
+    r = await client.request(method, URL + path, json=body, headers=auth_header(customer_user))
+    assert r.status_code == 403
+    assert kiosk == []
+
+
+async def test_supply_is_proxied(client: AsyncClient, admin_user: User, kiosk):
+    h = auth_header(admin_user)
+    items = [{"aroma_id": 7, "boxes_25g": 0, "boxes_50g": 3, "boxes_250g": 1, "row_note": "kapalı koli"}]
+    r = await client.put(f"{URL}/supply/drafts/2", json={"note": "Perşembe", "items": items, "base": 1766900000}, headers=h)
+    assert r.status_code == 200 and r.json()["echo"] == {"note": "Perşembe", "items": items, "base": 1766900000}
+    assert (kiosk[-1].method, kiosk[-1].url.path) == ("PUT", "/api/admin/supply/drafts/2")
+
+    r = await client.post(f"{URL}/supply/orders", json={"channel_id": 2, "items": [{"aroma_id": 7, "boxes_250g": 4}]}, headers=h)
+    assert r.json()["echo"] == {"channel_id": 2, "note": "", "base": None,
+                                "items": [{"aroma_id": 7, "boxes_25g": 0, "boxes_50g": 0, "boxes_250g": 4, "row_note": ""}]}
+    assert (kiosk[-1].method, kiosk[-1].url.path) == ("POST", "/api/admin/supply/orders")
+
+    channels = {"channels": [{"id": 1, "name": "Adalya", "brand_ids": [1]}, {"id": None, "name": "Yeni", "brand_ids": []}], "remove": [2]}
+    r = await client.put(f"{URL}/supply/channels", json=channels, headers=h)
+    assert r.json()["echo"] == channels and kiosk[-1].url.path == "/api/admin/supply/channels"
+
+    for path, sent in (("/supply", "/api/admin/supply"), ("/supply/orders/3", "/api/admin/supply/orders/3"),
+                       ("/supply/orders?offset=20&limit=50", "/api/admin/supply/orders?offset=20&limit=50")):
+        assert (await client.get(URL + path, headers=h)).status_code == 200
+        assert kiosk[-1].method == "GET" and kiosk[-1].url.raw_path.decode() == sent
+    assert all(c.headers["authorization"] == f"Bearer {TOKEN}" for c in kiosk)
+
+
+async def test_supply_conflict_reaches_the_panel(client: AsyncClient, admin_user: User, kiosk):
+    r = await client.put(f"{URL}/supply/drafts/2", json={"items": [], "base": 1}, headers=auth_header(admin_user))
+    assert r.status_code == 409 and r.json()["detail"] == {"error": "draft_changed", "draft": None}
+
+
+@pytest.mark.parametrize("item", [
+    {"boxes_25g": -1}, {"boxes_50g": 2.5}, {"boxes_50g": 2.0}, {"boxes_250g": "2"}, {"boxes_25g": True}, {"boxes_25g": 1000},
+    {"aroma_id": "7"}, {"price": 100}, {"boxes_25g": 1, "unit_price": 5}, {"row_note": "x" * 81}])
+async def test_supply_takes_whole_boxes_and_no_price_field(client: AsyncClient, admin_user: User, kiosk, item):
+    h = auth_header(admin_user)
+    body = {"items": [{"aroma_id": 7, **item}]}
+    assert (await client.put(f"{URL}/supply/drafts/1", json=body, headers=h)).status_code == 422
+    assert (await client.post(f"{URL}/supply/orders", json={"channel_id": 1, **body}, headers=h)).status_code == 422
+    assert (await client.post(f"{URL}/supply/orders", json={"channel_id": 1, "items": [], "total": 5}, headers=h)).status_code == 422
+    assert kiosk == []
