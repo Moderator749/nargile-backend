@@ -4,7 +4,8 @@ automatic triggers.
 Who sees what — the one rule every customer read goes through (`_visible`):
 published, not expired, published within the last 30 days, aimed at "ALL" or
 at the viewer's own group (their segment; no segment = Perakende), and, when it
-names a product, that product still on the storefront. A Perakende account
+names a product, that product still on the storefront and not hidden from the
+viewer by "Grup Erişim Kısıtlamaları". A Perakende account
 cannot fetch a Kafe or Toptan price notification by any route: the list, the
 count and marking one read all filter by it (a hidden one is a 404).
 Admins see every group's, so the panel's own header is never short.
@@ -18,16 +19,27 @@ storefront with what they last saw of it (`notification_watch`):
   the exchange rate alone is never a price drop — → "Fiyat Düştü", old → new
   TL price (both at today's rate), for that group;
   groups that fell by the same amounts share one notification;
-- no colour in stock before, one now → "Tekrar Stokta", for everyone.
+- no colour in stock before, one now → "Tekrar Stokta", for everyone;
+- on the storefront for the first time → "Yeni Ürün", for the groups it is
+  priced for, as soon as it is both priced and in stock. Until then it is kept
+  as `unannounced`: stock that comes later is its first, not "Tekrar Stokta".
 
-A rise (a routine price increase) is only remembered, never announced; a
-product seen for the first time is only remembered too. In "Onay kuyruğu" mode
-(the default) they arrive as drafts for the panel to approve; in "Anında
-yayınla" they publish at once. Anti-spam: one automatic notification per
-product, category and group within 24 hours — a later drop updates the draft
-still waiting, and is dropped when the earlier one is already out or was
-turned down; and more than `BULK_LIMIT` changes in one scan (a bulk
-repricing) always wait for approval, whatever the mode.
+Every product on the storefront takes part, whatever its category.
+
+A rise (a routine price increase) is only remembered, never announced. In
+"Onay kuyruğu" mode (the default) they arrive as drafts for the panel to
+approve; in "Anında yayınla" they publish at once — except "Yeni Ürün", which
+always waits for approval (an old product put back on the storefront for the
+first time since the watch began looks the same), and which the panel can switch
+off: new products are then only remembered. The very first scan of all, with
+nothing remembered yet, finds the shop as it is; no product is new to it.
+
+Anti-spam: one automatic notification per product, category and group within 24
+hours — a later drop updates the draft still waiting, and is dropped when the
+earlier one is already out or was turned down; a product's "Yeni Ürün" stands
+alone for its 24 hours, without a price or stock notification beside it; and
+more than `BULK_LIMIT` changes in one scan (a bulk repricing) always wait for
+approval, whatever the mode.
 """
 
 from __future__ import annotations
@@ -46,9 +58,11 @@ from app.models.catalog import CurrencyType, Inventory, Product, ProductVariant,
 from app.models.customer_notification import (
     ALL,
     AUTO_BACK_IN_STOCK,
+    AUTO_NEW_PRODUCT,
     AUTO_PRICE_DROP,
     BACK_IN_STOCK,
     DRAFT,
+    NEW_PRODUCT,
     PRICE_DROP,
     PUBLISHED,
     CustomerNotification,
@@ -59,6 +73,7 @@ from app.models.user import CustomerSegment, SegmentType, User, UserRole
 from app.services.exchange_rates import Rates, get_rates
 from app.services.pricing_engine import pick_price_row, row_in_try, to_try
 from app.services.shop_settings import read_setting, save_setting
+from app.services.tier_access import restrictions_for, visible
 
 logger = logging.getLogger("notify")
 
@@ -77,6 +92,9 @@ MODE_KEY = "notify_auto_mode"
 MODE_QUEUE, MODE_PUBLISH = "queue", "publish"
 MIN_DROP_KEY = "notify_price_drop_min_pct"
 MIN_DROP_DEFAULT = Decimal("5")
+#: "Yeni ürün bildirimi", on unless the panel has switched it off.
+NEW_PRODUCTS_KEY = "notify_new_products"
+ON, OFF = "on", "off"
 
 PRODUCT_CTA = "Ürüne Git"
 #: More changes than this in one scan is a bulk update: held for approval whatever the mode.
@@ -101,12 +119,21 @@ async def auto_settings(db: AsyncSession) -> dict:
         pct = MIN_DROP_DEFAULT
     if not (Decimal("0.5") <= pct <= Decimal("90")):
         pct = MIN_DROP_DEFAULT
-    return {"mode": MODE_PUBLISH if mode == MODE_PUBLISH else MODE_QUEUE, "min_drop_pct": pct}
+    return {
+        "mode": MODE_PUBLISH if mode == MODE_PUBLISH else MODE_QUEUE,
+        "min_drop_pct": pct,
+        "new_products": await read_setting(db, NEW_PRODUCTS_KEY) != OFF,
+    }
 
 
-async def save_auto_settings(db: AsyncSession, mode: str, min_drop_pct: Decimal, admin_id=None) -> None:
+async def save_auto_settings(
+    db: AsyncSession, mode: str, min_drop_pct: Decimal, admin_id=None, new_products: bool | None = None
+) -> None:
+    """`new_products` None: left as it is (a panel page older than the switch)."""
     await save_setting(db, MODE_KEY, mode, admin_id)
     await save_setting(db, MIN_DROP_KEY, str(min_drop_pct.quantize(Decimal("0.1"))), admin_id)
+    if new_products is not None:
+        await save_setting(db, NEW_PRODUCTS_KEY, ON if new_products else OFF, admin_id)
 
 
 # ── Who sees what ─────────────────────────────────────────────────────────────
@@ -127,9 +154,15 @@ async def viewer_group(db: AsyncSession, user: User) -> str | None:
     return _segment_codes.get(user.segment_id, SegmentType.RETAIL.value)
 
 
-def _visible(group: str | None, now: datetime):
-    N = CustomerNotification
-    product_live = exists(select(Product.id).where(Product.id == N.product_id, Product.on_storefront()))
+async def _visible(db: AsyncSession, user: User):
+    """What this viewer gets: sent to their group, out now, and not about a
+    product that is off the storefront or hidden from them ("Grup Erişim
+    Kısıtlamaları", for their group or their account alone)."""
+    N, now = CustomerNotification, _now()
+    group, access = await viewer_group(db, user), await restrictions_for(db, user)
+    product_live = exists(
+        select(Product.id).where(Product.id == N.product_id, Product.on_storefront(), visible(access))
+    )
     clauses = [
         N.status == PUBLISHED,
         N.published_at.is_not(None),
@@ -149,21 +182,19 @@ def _unread(user_id: uuid.UUID):
 
 
 async def unread_count(db: AsyncSession, user: User) -> int:
-    group = await viewer_group(db, user)
     return await db.scalar(
-        select(func.count(CustomerNotification.id)).where(_visible(group, _now()), _unread(user.id))
+        select(func.count(CustomerNotification.id)).where(await _visible(db, user), _unread(user.id))
     ) or 0
 
 
 async def list_for(db: AsyncSession, user: User, limit: int = 100) -> list[tuple[CustomerNotification, datetime | None]]:
     """The viewer's notifications with when they read each: unread first, newest first."""
-    group = await viewer_group(db, user)
     R = CustomerNotificationRead
     N = CustomerNotification
     rows = await db.execute(
         select(N, R.read_at)
         .outerjoin(R, and_(R.notification_id == N.id, R.user_id == user.id))
-        .where(_visible(group, _now()))
+        .where(await _visible(db, user))
         .order_by(R.read_at.is_(None).desc(), N.published_at.desc(), N.id.desc())
         .limit(limit)
     )
@@ -172,9 +203,8 @@ async def list_for(db: AsyncSession, user: User, limit: int = 100) -> list[tuple
 
 async def mark_read(db: AsyncSession, user: User, notification_id: int) -> bool:
     """False when the viewer may not see it (the caller answers 404)."""
-    group = await viewer_group(db, user)
     seen = await db.scalar(
-        select(CustomerNotification.id).where(CustomerNotification.id == notification_id, _visible(group, _now()))
+        select(CustomerNotification.id).where(CustomerNotification.id == notification_id, await _visible(db, user))
     )
     if seen is None:
         return False
@@ -188,9 +218,8 @@ async def mark_read(db: AsyncSession, user: User, notification_id: int) -> bool:
 
 
 async def mark_all_read(db: AsyncSession, user: User) -> int:
-    group = await viewer_group(db, user)
     ids = (
-        await db.scalars(select(CustomerNotification.id).where(_visible(group, _now()), _unread(user.id)))
+        await db.scalars(select(CustomerNotification.id).where(await _visible(db, user), _unread(user.id)))
     ).all()
     if ids:
         await db.execute(
@@ -248,6 +277,14 @@ def _stock_text(name: str) -> tuple[str, str]:
     return f"Tekrar stokta: {name}"[:120], f"{name} yeniden stoklarımızda; tükenmeden siparişinizi verebilirsiniz."
 
 
+def _new_product_text(name: str) -> tuple[str, str]:
+    """No price in it: each group sees its own on the product's page."""
+    return (
+        f"Yeni ürün: {name}"[:120],
+        f"{name} ürünlerimiz arasına katıldı; özelliklerini ürün sayfasında inceleyebilirsiniz.",
+    )
+
+
 @dataclass(frozen=True)
 class Seen:
     """A group's price as the scan sees it: the amount as entered (`src`, after
@@ -282,6 +319,11 @@ class Current:
     #: A foreign-currency price could not be put in TL (no rate): its prices
     #: are neither compared nor remembered this time.
     unpriced: bool = False
+
+    @property
+    def on_sale(self) -> bool:
+        """Priced for at least one group, and in stock."""
+        return bool(self.prices) and self.in_stock and not self.unpriced
 
 
 async def _rates_or_none() -> Rates | None:
@@ -444,6 +486,26 @@ async def _emit_back_in_stock(db, product, mode: str, now: datetime) -> int:
     return 1
 
 
+async def _emit_new_product(db, product, groups: list[str]) -> int:
+    """A draft whatever the mode, for the `groups` it has a price for. Once per
+    product: one written by hand in the panel counts too."""
+    if await db.scalar(
+        select(CustomerNotification.id)
+        .where(CustomerNotification.product_id == product.id, CustomerNotification.category == NEW_PRODUCT)
+        .limit(1)
+    ):
+        return 0
+    title, body = _new_product_text(product.name)
+    db.add(
+        _new_auto(
+            title=title, body=body, category=NEW_PRODUCT, source=AUTO_NEW_PRODUCT,
+            target_groups=[ALL] if len(groups) == len(GROUPS) else groups,
+            product_id=product.id, cta_url=f"/product/{product.slug}",
+        )
+    )
+    return 1
+
+
 async def scan(db: AsyncSession, product_ids: list[uuid.UUID] | None = None, now: datetime | None = None) -> dict:
     """Compare the storefront with what was last seen, write the notifications
     the changes call for, remember what is seen now, commit. `product_ids`
@@ -452,7 +514,7 @@ async def scan(db: AsyncSession, product_ids: list[uuid.UUID] | None = None, now
     if not await db.scalar(text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _SCAN_LOCK}):
         return {"skipped": True, "created": 0, "updated": 0, "seen": 0, "bulk": False}
     settings_ = await auto_settings(db)
-    mode, min_pct = settings_["mode"], settings_["min_drop_pct"]
+    mode, min_pct, announce_new = settings_["mode"], settings_["min_drop_pct"], settings_["new_products"]
     state, rates = await _current_state(db, product_ids)
     if not state:
         await db.commit()
@@ -461,6 +523,20 @@ async def scan(db: AsyncSession, product_ids: list[uuid.UUID] | None = None, now
     if product_ids is not None:
         watch_q = watch_q.where(NotificationWatch.product_id.in_(product_ids))
     watched = {w.product_id: w for w in (await db.scalars(watch_q)).all()}
+    # Nothing remembered at all yet: this scan meets the shop as it is.
+    first_scan = not watched and await db.scalar(select(NotificationWatch.product_id).limit(1)) is None
+    # A "Yeni Ürün" of the last 24 hours stands alone; one turned down does not.
+    just_announced = set(
+        (
+            await db.scalars(
+                select(CustomerNotification.product_id).where(
+                    CustomerNotification.source == AUTO_NEW_PRODUCT,
+                    CustomerNotification.rejected.is_(False),
+                    CustomerNotification.created_at > now - DEDUP_WINDOW,
+                )
+            )
+        ).all()
+    )
     created = updated = 0
     products: dict[uuid.UUID, Product] = {}
 
@@ -472,18 +548,31 @@ async def scan(db: AsyncSession, product_ids: list[uuid.UUID] | None = None, now
     # First pass: what changed. Nothing is written until the size is known.
     price_events: list[tuple[uuid.UUID, list[tuple[str, Decimal, Decimal]]]] = []
     stock_events: list[uuid.UUID] = []
+    new_events: list[tuple[uuid.UUID, list[str]]] = []
     for pid, current in state.items():
         stored = {g: seen.stored() for g, seen in sorted(current.prices.items())}
         w = watched.get(pid)
         if w is None:
-            # First sight: remembered, never announced. Not while a price could
-            # not be put in TL: it is first seen once the rate is back.
-            if not current.unpriced:
-                db.add(NotificationWatch(product_id=pid, prices=stored, in_stock=current.in_stock))
-            continue
-        if not current.unpriced:
+            # First sight. Not while a price could not be put in TL: it is
+            # first seen once the rate is back.
+            if current.unpriced:
+                continue
+            w = NotificationWatch(
+                product_id=pid, prices=stored, in_stock=current.in_stock, unannounced=not first_scan
+            )
+            db.add(w)
+        if w.unannounced:
+            # Not on sale before now: its price moves and its first stock are no
+            # news of their own. Switched off, it still stops being new here, so
+            # switching on later does not announce what came in the meantime.
+            if current.on_sale:
+                w.unannounced = False
+                if announce_new:
+                    new_events.append((pid, [g for g in GROUPS if g in current.prices]))
+        elif pid not in just_announced:
             drops = []
-            for group, new in current.prices.items():
+            prices = {} if current.unpriced else current.prices
+            for group, new in prices.items():
                 old = Seen.parse(w.prices.get(group))
                 if old is None:
                     continue  # this group's first sight
@@ -492,18 +581,19 @@ async def scan(db: AsyncSession, product_ids: list[uuid.UUID] | None = None, now
                     drops.append((group, *moved))
             if drops:
                 price_events.append((pid, drops))
-            if w.prices != stored:
-                # Rises, the day's rate and small moves alike: remembered, never announced.
-                w.prices = stored
-        if current.in_stock and not w.in_stock:
-            stock_events.append(pid)
+            if current.in_stock and not w.in_stock:
+                stock_events.append(pid)
+        if not current.unpriced and w.prices != stored:
+            # Rises, the day's rate and small moves alike: remembered, never announced.
+            w.prices = stored
         if w.in_stock != current.in_stock:
             w.in_stock = current.in_stock
 
     # A bulk repricing or a big delivery (an exchange-rate drop, a worksheet
     # applied, a stock import) is not news product by product: past the limit
     # its notifications wait in the queue even in "Anında yayınla".
-    bulk = len(price_events) + len(stock_events) > BULK_LIMIT
+    changes = len(price_events) + len(stock_events) + len(new_events)
+    bulk = changes > BULK_LIMIT
     emit_mode = MODE_QUEUE if bulk else mode
     for pid, drops in price_events:
         c, u = await _emit_price_drop(db, await product_of(pid), drops, emit_mode, now)
@@ -511,8 +601,10 @@ async def scan(db: AsyncSession, product_ids: list[uuid.UUID] | None = None, now
         updated += u
     for pid in stock_events:
         created += await _emit_back_in_stock(db, await product_of(pid), emit_mode, now)
+    for pid, groups in new_events:
+        created += await _emit_new_product(db, await product_of(pid), groups)
     if bulk and mode == MODE_PUBLISH:
-        logger.warning("Notification scan: %d changes at once, held in the approval queue.", len(price_events) + len(stock_events))
+        logger.warning("Notification scan: %d changes at once, held in the approval queue.", changes)
     await db.commit()
     if created or updated:
         logger.info("Notification scan: %d created, %d updated.", created, updated)

@@ -89,7 +89,7 @@ async def _run_stock_alerts() -> None:
 
 
 async def _run_notification_scan() -> None:
-    """Scheduled job: "Bildirimler"'s automatic triggers (price drops, back in stock)."""
+    """Scheduled job: "Bildirimler"'s automatic triggers (price drops, back in stock, new products)."""
     try:
         await customer_notifications.scan_job(async_session)
     except Exception:

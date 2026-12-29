@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.models.customer_notification import ALL
 from app.services.customer_notifications import GROUPS, MAX_VALID_DAYS
 
-Category = Literal["price_drop", "back_in_stock", "vip_offer", "announcement"]
+Category = Literal["price_drop", "back_in_stock", "new_product", "vip_offer", "announcement"]
 
 
 class NotificationRead(BaseModel):
@@ -121,6 +121,8 @@ class AdminNotificationList(BaseModel):
 class AutoSettings(BaseModel):
     mode: Literal["queue", "publish"]
     min_drop_pct: Decimal = Field(ge=Decimal("0.5"), le=Decimal("90"))
+    #: "Yeni Ürün" drafts, on or off. Left out of a save, it stays as it was.
+    new_products: bool | None = None
 
 
 class BulkIds(BaseModel):

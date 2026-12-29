@@ -290,7 +290,7 @@ async def admin_settings(_: User = Depends(get_current_admin_user), db: AsyncSes
 
 @admin.put("/settings", response_model=AutoSettings)
 async def admin_save_settings(body: AutoSettings, me: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
-    await svc.save_auto_settings(db, body.mode, body.min_drop_pct, me.id)
+    await svc.save_auto_settings(db, body.mode, body.min_drop_pct, me.id, new_products=body.new_products)
     await db.commit()
     return AutoSettings(**await svc.auto_settings(db))
 

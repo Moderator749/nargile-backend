@@ -6,9 +6,9 @@ groups — the customer segments (RETAIL / CAFE / WHOLESALE / DEALER), or "ALL"
 account in `customer_notification_reads`; nothing is copied per recipient.
 
 Two sources: the admin's own ("manual"), and the automatic triggers of
-`app.services.customer_notifications` ("auto_price_drop", "auto_back_in_stock"),
-which compare the catalogue with `notification_watch`, the last prices and stock
-state they saw.
+`app.services.customer_notifications` ("auto_price_drop", "auto_back_in_stock",
+"auto_new_product"), which compare the catalogue with `notification_watch`, the
+last prices and stock state they saw.
 
 Not the e-mail / SMS tables of `app.models.notification` (campaigns, logs):
 those are messages sent out; these are read inside the site.
@@ -30,6 +30,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
+from sqlalchemy import false as sa_false
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -37,13 +38,15 @@ from app.core.database import Base
 
 # Categories, as stored.
 PRICE_DROP, BACK_IN_STOCK, VIP_OFFER, ANNOUNCEMENT = "price_drop", "back_in_stock", "vip_offer", "announcement"
-CATEGORIES = (PRICE_DROP, BACK_IN_STOCK, VIP_OFFER, ANNOUNCEMENT)
+NEW_PRODUCT = "new_product"
+CATEGORIES = (PRICE_DROP, BACK_IN_STOCK, NEW_PRODUCT, VIP_OFFER, ANNOUNCEMENT)
 # Statuses.
 DRAFT, PUBLISHED, ARCHIVED = "draft", "published", "archived"
 STATUSES = (DRAFT, PUBLISHED, ARCHIVED)
 # Sources.
 MANUAL, AUTO_PRICE_DROP, AUTO_BACK_IN_STOCK = "manual", "auto_price_drop", "auto_back_in_stock"
-SOURCES = (MANUAL, AUTO_PRICE_DROP, AUTO_BACK_IN_STOCK)
+AUTO_NEW_PRODUCT = "auto_new_product"
+SOURCES = (MANUAL, AUTO_PRICE_DROP, AUTO_BACK_IN_STOCK, AUTO_NEW_PRODUCT)
 #: Every group at once.
 ALL = "ALL"
 
@@ -142,4 +145,7 @@ class NotificationWatch(Base):
     # {"RETAIL": "1850.00", "CAFE": "1500.00"}
     prices: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     in_stock: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # "Henüz duyurulmadı": new on the storefront, and not yet priced and in stock
+    # there. The first time it is both, it is a "Yeni Ürün", and this is cleared.
+    unannounced: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sa_false())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now, onupdate=_now)

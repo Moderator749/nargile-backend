@@ -1,15 +1,15 @@
 """In-site notifications ("Bildirimler"): group isolation, read tracking, the
-panel's publish flow, and the automatic price-drop / back-in-stock triggers
-with their anti-spam rules."""
+panel's publish flow, and the automatic price-drop / back-in-stock / new-product
+triggers with their anti-spam rules."""
 
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 
-from app.models.catalog import Inventory, Product, ProductVariant, VariantPrice, WarehouseType
+from app.models.catalog import Category, Inventory, Product, ProductCategory, ProductVariant, VariantPrice, WarehouseType
 from app.models.customer_notification import CustomerNotification, NotificationWatch
 from app.models.settings import ShopSetting
 from app.models.user import SegmentType, User, UserRole
@@ -18,6 +18,7 @@ from app.services.exchange_rates import Rates, RatesUnavailable
 from tests.conftest import auth_header
 
 NOW = datetime.now(timezone.utc)
+RULES = "/api/v1/admin/access-rules"
 
 
 RATES = {"rates": Rates(bulletin_date=date.today(), try_per_unit={"USD": Decimal("50"), "EUR": Decimal("55")})}
@@ -42,7 +43,7 @@ def fixed_rates(monkeypatch):
 async def clean(db_session):
     async def wipe():
         await db_session.execute(delete(CustomerNotification))
-        await db_session.execute(delete(ShopSetting).where(ShopSetting.key.in_([svc.MODE_KEY, svc.MIN_DROP_KEY])))
+        await db_session.execute(delete(ShopSetting).where(ShopSetting.key.in_([svc.MODE_KEY, svc.MIN_DROP_KEY, svc.NEW_PRODUCTS_KEY])))
         await db_session.commit()
 
     await wipe()
@@ -101,6 +102,15 @@ async def _product(db, segments, prices: dict[SegmentType, str], qty: int = 10, 
     await db.commit()
     await db.refresh(product)
     return product, variant
+
+
+async def _known(db, *products):
+    """Products the shop has sold for a while: scanned once, and no longer new."""
+    ids = [p.id for p in products]
+    await svc.scan(db, ids)
+    await db.execute(update(NotificationWatch).where(NotificationWatch.product_id.in_(ids)).values(unannounced=False))
+    await db.execute(delete(CustomerNotification).where(CustomerNotification.product_id.in_(ids)))
+    await db.commit()
 
 
 async def _set_price(db, segments, variant, code: SegmentType, price: str):
@@ -183,6 +193,48 @@ async def test_drafts_expired_old_archived_and_hidden_products_are_not_shown(cli
     user = await _user(db_session, segments, SegmentType.RETAIL)
     data = (await client.get("/api/v1/notifications", headers=auth_header(user))).json()
     assert [i["id"] for i in data["items"]] == [live.id]
+
+
+async def test_no_notification_about_a_product_hidden_from_the_viewer(client, db_session, segments, admin_user):
+    """ "Grup Erişim Kısıtlamaları", for one account or a whole group: the
+    product is in none of their lists, so it is not in this one either."""
+    herbal = await _category(db_session, "Bitkisel Ürünler")
+    child = Category(name="Alt", slug=f"alt-{uuid.uuid4().hex[:6]}", parent_id=herbal.id)
+    db_session.add(child)
+    await db_session.commit()
+    product, _ = await _product(db_session, segments, ALL_PRICES)
+    await _put_in(db_session, product, child)  # a subcategory goes with its parent
+    hidden = await _note(db_session, ["ALL"], product_id=product.id, title="Bitkisel ürün")
+    await _note(db_session, ["ALL"], title="Herkese")
+    closed, other = await _user(db_session, segments, SegmentType.DEALER), await _user(db_session, segments, SegmentType.DEALER)
+    cafe, admin = await _user(db_session, segments, SegmentType.CAFE), auth_header(admin_user)
+    rules = {"category_ids": [herbal.id]}
+
+    async def titles(user):
+        r = await client.get("/api/v1/notifications", headers=auth_header(user))
+        return sorted(i["title"] for i in r.json()["items"])
+
+    async def count(user):
+        return (await client.get("/api/v1/notifications/unread-count", headers=auth_header(user))).json()["unread"]
+
+    both = ["Bitkisel ürün", "Herkese"]
+    try:
+        assert (await client.put(f"{RULES}/customers/{closed.id}", headers=admin, json=rules)).status_code == 200
+        assert (await client.put(f"{RULES}/CAFE", headers=admin, json=rules)).status_code == 200
+        for user in (closed, cafe):
+            assert await titles(user) == ["Herkese"] and await count(user) == 1
+            r = await client.post(f"/api/v1/notifications/{hidden.id}/read", headers=auth_header(user))
+            assert r.status_code == 404
+            await client.post("/api/v1/notifications/read-all", headers=auth_header(user))
+        # Nobody else is touched: the same group's other account, the panel.
+        assert await titles(other) == both and await count(other) == 2
+        assert await titles(admin_user) == both
+    finally:
+        await client.put(f"{RULES}/customers/{closed.id}", headers=admin, json={})
+        await client.put(f"{RULES}/CAFE", headers=admin, json={})
+    # Opened again: it is there, and still unread.
+    for user in (closed, cafe):
+        assert await titles(user) == both and await count(user) == 1
 
 
 async def test_guests_have_no_notifications(client):
@@ -284,9 +336,11 @@ async def test_rejecting_a_manual_draft_deletes_it(client, db_session, admin_use
 
 async def test_settings_round_trip_and_bounds(client, admin_user):
     h = auth_header(admin_user)
-    assert (await client.get("/api/v1/admin/notifications/settings", headers=h)).json() == {"mode": "queue", "min_drop_pct": "5"}
+    assert (await client.get("/api/v1/admin/notifications/settings", headers=h)).json() == {
+        "mode": "queue", "min_drop_pct": "5", "new_products": True,
+    }
     saved = await client.put("/api/v1/admin/notifications/settings", headers=h, json={"mode": "publish", "min_drop_pct": "7.5"})
-    assert saved.json() == {"mode": "publish", "min_drop_pct": "7.5"}
+    assert saved.json() == {"mode": "publish", "min_drop_pct": "7.5", "new_products": True}
     assert (await client.put("/api/v1/admin/notifications/settings", headers=h, json={"mode": "x", "min_drop_pct": "5"})).status_code == 422
     assert (await client.put("/api/v1/admin/notifications/settings", headers=h, json={"mode": "queue", "min_drop_pct": "0"})).status_code == 422
 
@@ -298,8 +352,7 @@ async def test_a_price_drop_over_the_threshold_queues_one_draft_per_group(client
     product, variant = await _product(
         db_session, segments, {SegmentType.RETAIL: "1850", SegmentType.CAFE: "1500", SegmentType.WHOLESALE: "1400"}
     )
-    first = await svc.scan(db_session, [product.id])
-    assert first["created"] == 0  # first sight: remembered only
+    await _known(db_session, product)
     assert await db_session.get(NotificationWatch, product.id) is not None
 
     await _set_price(db_session, segments, variant, SegmentType.RETAIL, "1690")  # −8.6 %
@@ -329,7 +382,7 @@ async def test_a_price_drop_over_the_threshold_queues_one_draft_per_group(client
 
 async def test_price_rises_never_notify(db_session, segments):
     product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "1000"})
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     for price in ("1100", "1300", "2000"):
         await _set_price(db_session, segments, variant, SegmentType.RETAIL, price)
         await svc.scan(db_session, [product.id])
@@ -343,7 +396,7 @@ async def test_price_rises_never_notify(db_session, segments):
 
 async def test_groups_falling_by_the_same_amounts_share_one_notification(db_session, segments):
     product, variant = await _product(db_session, segments, {SegmentType.CAFE: "500", SegmentType.WHOLESALE: "500"})
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     for code in (SegmentType.CAFE, SegmentType.WHOLESALE):
         await _set_price(db_session, segments, variant, code, "400")
     await svc.scan(db_session, [product.id])
@@ -353,7 +406,7 @@ async def test_groups_falling_by_the_same_amounts_share_one_notification(db_sess
 
 async def test_within_24_hours_a_second_drop_updates_the_waiting_draft(db_session, segments):
     product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "1000"})
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     await _set_price(db_session, segments, variant, SegmentType.RETAIL, "900")
     await svc.scan(db_session, [product.id])
     await _set_price(db_session, segments, variant, SegmentType.RETAIL, "800")
@@ -365,7 +418,7 @@ async def test_within_24_hours_a_second_drop_updates_the_waiting_draft(db_sessio
 
 async def test_once_out_or_turned_down_nothing_more_for_24_hours(client, db_session, segments, admin_user):
     product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "1000"})
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     await _set_price(db_session, segments, variant, SegmentType.RETAIL, "900")
     await svc.scan(db_session, [product.id])
     [n] = await _autos(db_session, product)
@@ -386,7 +439,7 @@ async def test_publish_mode_puts_it_live_at_once(client, db_session, segments, a
         "/api/v1/admin/notifications/settings", headers=auth_header(admin_user), json={"mode": "publish", "min_drop_pct": "10"}
     )
     product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "1000"})
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     await _set_price(db_session, segments, variant, SegmentType.RETAIL, "920")  # −8 %: under the 10 % now set
     await svc.scan(db_session, [product.id])
     assert await _autos(db_session, product) == []
@@ -400,7 +453,7 @@ async def test_publish_mode_puts_it_live_at_once(client, db_session, segments, a
 
 async def test_back_in_stock_for_everyone_once_a_day(db_session, segments):
     product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "100"}, qty=0)
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     await _set_stock(db_session, variant, 5)
     assert (await svc.scan(db_session, [product.id]))["created"] == 1
     [n] = await _autos(db_session, product)
@@ -415,7 +468,7 @@ async def test_back_in_stock_for_everyone_once_a_day(db_session, segments):
 
 async def test_a_product_in_stock_from_the_start_is_not_news(db_session, segments):
     product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "100"}, qty=4)
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     await _set_stock(db_session, variant, 9)
     await svc.scan(db_session, [product.id])
     assert await _autos(db_session, product) == []
@@ -439,7 +492,7 @@ async def test_a_bulk_repricing_waits_for_approval_even_in_publish_mode(client, 
     )
     made = [await _product(db_session, segments, {SegmentType.RETAIL: "1000"}) for _ in range(svc.BULK_LIMIT + 1)]
     ids = [p.id for p, _ in made]
-    await svc.scan(db_session, ids)
+    await _known(db_session, *[p for p, _ in made])
     for _, variant in made:
         await _set_price(db_session, segments, variant, SegmentType.RETAIL, "800")
     result = await svc.scan(db_session, ids)
@@ -458,7 +511,7 @@ async def test_a_euro_price_drop_is_announced_in_tl_at_todays_rate(db_session, s
     product, variant = await _product(
         db_session, segments, {SegmentType.RETAIL: "2.60", SegmentType.CAFE: "2.15"}, currency="EUR"
     )
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     w = await db_session.get(NotificationWatch, product.id)
     assert w.prices["RETAIL"] == {"src": "2.60", "cur": "EUR", "tl": "143.00"}  # 2.60 × 55 = 143
     assert w.prices["CAFE"] == {"src": "2.15", "cur": "EUR", "tl": "118.25"}  # a business group keeps kuruş
@@ -474,7 +527,7 @@ async def test_a_euro_price_drop_is_announced_in_tl_at_todays_rate(db_session, s
 
 async def test_a_dollar_price_drop_too(db_session, segments):
     product, variant = await _product(db_session, segments, {SegmentType.WHOLESALE: "10.00"}, currency="USD")
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     await _set_price(db_session, segments, variant, SegmentType.WHOLESALE, "9.00")
     await svc.scan(db_session, [product.id])
     [n] = await _autos(db_session, product)
@@ -483,7 +536,7 @@ async def test_a_dollar_price_drop_too(db_session, segments):
 
 async def test_the_exchange_rate_alone_never_makes_a_price_drop(db_session, segments, fixed_rates):
     product, _ = await _product(db_session, segments, {SegmentType.RETAIL: "10.00"}, currency="EUR")
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     # The lira strengthens 20 %: the TL price falls 550 → 440, the euro price is the same.
     fixed_rates["rates"] = Rates(bulletin_date=date.today(), try_per_unit={"USD": Decimal("40"), "EUR": Decimal("44")})
     await svc.scan(db_session, [product.id])
@@ -496,7 +549,7 @@ async def test_the_exchange_rate_alone_never_makes_a_price_drop(db_session, segm
 async def test_without_rates_foreign_products_are_skipped_and_their_watch_kept(db_session, segments, fixed_rates):
     product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "2.60"}, currency="EUR", qty=0)
     try_product, _ = await _product(db_session, segments, {SegmentType.RETAIL: "100"})
-    await svc.scan(db_session, [product.id, try_product.id])
+    await _known(db_session, product, try_product)
     before = dict((await db_session.get(NotificationWatch, product.id)).prices)
 
     fixed_rates["rates"] = None
@@ -529,7 +582,7 @@ async def test_a_try_only_scan_never_asks_for_rates(db_session, segments, monkey
 
     monkeypatch.setattr(svc, "get_rates", must_not_fetch)
     product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "100"})
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     await _set_price(db_session, segments, variant, SegmentType.RETAIL, "90")
     assert (await svc.scan(db_session, [product.id]))["created"] == 1
 
@@ -537,7 +590,7 @@ async def test_a_try_only_scan_never_asks_for_rates(db_session, segments, monkey
 async def test_a_change_of_currency_compares_the_tl_prices(db_session, segments):
     # Was €2.60 (143 TL); now typed in TRY at 120 → −16 % in TL.
     product, variant = await _product(db_session, segments, {SegmentType.RETAIL: "2.60"}, currency="EUR")
-    await svc.scan(db_session, [product.id])
+    await _known(db_session, product)
     db_session.add(VariantPrice(
         variant_id=variant.id, segment_id=segments[SegmentType.RETAIL].id, currency="TRY",
         price_excl_tax=Decimal("100.00"), price_incl_tax=Decimal("120.00"), vat_rate=Decimal("20"),
@@ -564,7 +617,7 @@ async def test_a_bulk_euro_repricing_is_held_for_approval(client, db_session, se
     )
     made = [await _product(db_session, segments, {SegmentType.RETAIL: "2.60"}, currency="EUR") for _ in range(svc.BULK_LIMIT + 1)]
     ids = [p.id for p, _ in made]
-    await svc.scan(db_session, ids)
+    await _known(db_session, *[p for p, _ in made])
     for _, variant in made:
         await _set_price(db_session, segments, variant, SegmentType.RETAIL, "2.40")
     result = await svc.scan(db_session, ids)
@@ -573,3 +626,303 @@ async def test_a_bulk_euro_repricing_is_held_for_approval(client, db_session, se
         (await db_session.scalars(select(CustomerNotification.status).where(CustomerNotification.product_id.in_(ids)))).all()
     )
     assert statuses == {"draft"}
+
+
+# ── "Yeni Ürün" ───────────────────────────────────────────────────────────────
+
+ALL_PRICES = {SegmentType.RETAIL: "1850", SegmentType.CAFE: "1500", SegmentType.WHOLESALE: "1400", SegmentType.DEALER: "1300"}
+
+
+@pytest.fixture
+async def shop(db_session, segments):
+    """A shop the watch already knows: what comes onto the storefront now is new."""
+    product, _ = await _product(db_session, segments, ALL_PRICES)
+    db_session.add(NotificationWatch(product_id=product.id, prices={}, in_stock=True))
+    await db_session.commit()
+
+
+async def _category(db, name: str) -> Category:
+    category = Category(name=name, slug=f"{name.lower().replace(' ', '-').replace('ü', 'u')}-{uuid.uuid4().hex[:6]}")
+    db.add(category)
+    await db.commit()
+    return category
+
+
+async def _put_in(db, product, category):
+    product.category_id = category.id
+    db.add(ProductCategory(product_id=product.id, category_id=category.id, position=0))
+    await db.commit()
+
+
+async def _watch(db, product) -> NotificationWatch:
+    return await db.scalar(
+        select(NotificationWatch).where(NotificationWatch.product_id == product.id).execution_options(populate_existing=True)
+    )
+
+
+async def _news(db, product) -> list[tuple[str, str]]:
+    return [(n.category, n.status) for n in await _autos(db, product)]
+
+
+async def _publish_product(db, product, on: bool):
+    await db.execute(update(Product).where(Product.id == product.id).values(is_published=on))
+    await db.commit()
+
+
+async def _settings(client, admin, **changes):
+    r = await client.put(
+        "/api/v1/admin/notifications/settings", headers=auth_header(admin),
+        json={"mode": "queue", "min_drop_pct": "5", **changes},
+    )
+    assert r.status_code == 200
+    return r.json()
+
+
+async def test_the_very_first_scan_finds_the_shop_as_it_is(db_session, segments):
+    await db_session.execute(delete(NotificationWatch))
+    await db_session.commit()
+    stocked, _ = await _product(db_session, segments, ALL_PRICES)
+    empty, variant = await _product(db_session, segments, ALL_PRICES, qty=0)
+    assert (await svc.scan(db_session))["created"] == 0
+    assert not (await _watch(db_session, stocked)).unannounced and not (await _watch(db_session, empty)).unannounced
+    # It was sold out, not new: its stock is "Tekrar Stokta".
+    await _set_stock(db_session, variant, 5)
+    await svc.scan(db_session)
+    assert await _news(db_session, empty) == [("back_in_stock", "draft")]
+    assert await _news(db_session, stocked) == []
+
+
+async def test_products_watched_before_this_rule_are_not_new(db_session, segments):
+    # As the migration leaves them: a row of the old kind, the new column at its default.
+    old, _ = await _product(db_session, segments, ALL_PRICES)
+    sold_out, variant = await _product(db_session, segments, ALL_PRICES, qty=0)
+    for product, in_stock in ((old, True), (sold_out, False)):
+        await db_session.execute(
+            text("INSERT INTO notification_watch (product_id, prices, in_stock) VALUES (:p, '{}'::jsonb, :s)"),
+            {"p": product.id, "s": in_stock},
+        )
+    await db_session.commit()
+    assert (await svc.scan(db_session, [old.id, sold_out.id]))["created"] == 0
+    await _set_stock(db_session, variant, 3)
+    await svc.scan(db_session, [old.id, sold_out.id])
+    assert await _news(db_session, old) == []
+    assert await _news(db_session, sold_out) == [("back_in_stock", "draft")]
+
+
+@pytest.mark.parametrize("category", ["Bitkisel Ürünler", "Lüleler", None])
+async def test_a_new_product_of_any_category_queues_one_draft(client, db_session, segments, admin_user, shop, category):
+    product, _ = await _product(db_session, segments, ALL_PRICES)
+    if category:
+        await _put_in(db_session, product, await _category(db_session, category))
+    assert (await svc.scan(db_session, [product.id]))["created"] == 1
+
+    [n] = await _autos(db_session, product)
+    assert (n.status, n.source, n.category, n.target_groups) == ("draft", "auto_new_product", "new_product", ["ALL"])
+    assert n.title == f"Yeni ürün: {product.name}" and product.name in n.body
+    assert n.cta_url == f"/product/{product.slug}" and n.valid_days == 30
+    # No price, in figures or in words: each group sees its own on the page.
+    assert (n.old_price, n.new_price) == (None, None)
+    written = (n.title + n.body).replace(product.name, "")
+    assert not any(c.isdigit() for c in written) and "₺" not in written and "TL" not in written and "fiyat" not in written.lower()
+
+    # One, however often it is scanned.
+    for _ in range(3):
+        assert (await svc.scan(db_session, [product.id]))["created"] == 0
+    assert len(await _autos(db_session, product)) == 1
+
+    # In the approval queue; no customer sees it before "Onayla ve Yayınla", every group after.
+    h = auth_header(admin_user)
+    pending = (await client.get("/api/v1/admin/notifications?view=pending", headers=h)).json()
+    assert [(i["id"], i["category"], i["product_name"]) for i in pending["items"]] == [(n.id, "new_product", product.name)]
+    assert (await client.get("/api/v1/admin/notifications?view=drafts", headers=h)).json()["items"] == []
+    customers = [await _user(db_session, segments, code) for code in (*SegmentType, None)]
+    for user in customers:
+        assert (await client.get("/api/v1/notifications", headers=auth_header(user))).json()["items"] == []
+    await client.post("/api/v1/admin/notifications/publish", headers=h, json={"ids": [n.id]})
+    for user in customers:
+        [seen] = (await client.get("/api/v1/notifications", headers=auth_header(user))).json()["items"]
+        assert (seen["category"], seen["cta_url"]) == ("new_product", f"/product/{product.slug}")
+
+
+async def test_a_new_product_waits_for_approval_even_in_publish_mode(client, db_session, segments, admin_user, shop):
+    await _settings(client, admin_user, mode="publish")
+    product, _ = await _product(db_session, segments, ALL_PRICES)
+    await svc.scan(db_session, [product.id])
+    assert await _news(db_session, product) == [("new_product", "draft")]
+
+
+@pytest.mark.parametrize("category", ["Bitkisel Ürünler", None])
+async def test_the_first_stock_of_a_new_product_is_new_not_back(db_session, segments, shop, category):
+    product, variant = await _product(db_session, segments, ALL_PRICES, qty=0)
+    if category:
+        await _put_in(db_session, product, await _category(db_session, category))
+    assert (await svc.scan(db_session, [product.id]))["created"] == 0
+    assert (await _watch(db_session, product)).unannounced
+    await _set_stock(db_session, variant, 8)
+    assert (await svc.scan(db_session, [product.id]))["created"] == 1
+    assert await _news(db_session, product) == [("new_product", "draft")]
+    assert not (await _watch(db_session, product)).unannounced
+
+    # From then on it is a product like any other: sold out and back, days later.
+    await _set_stock(db_session, variant, 0)
+    await svc.scan(db_session, [product.id], now=NOW + timedelta(days=3))
+    await _set_stock(db_session, variant, 4)
+    await svc.scan(db_session, [product.id], now=NOW + timedelta(days=4))
+    assert await _news(db_session, product) == [("new_product", "draft"), ("back_in_stock", "draft")]
+
+
+async def test_a_new_product_without_a_price_waits_for_one(db_session, segments, shop):
+    product, variant = await _product(db_session, segments, {})
+    assert (await svc.scan(db_session, [product.id]))["created"] == 0
+    db_session.add(VariantPrice(
+        variant_id=variant.id, segment_id=segments[SegmentType.RETAIL].id, currency="TRY",
+        price_excl_tax=Decimal("100.00"), price_incl_tax=Decimal("120.00"), vat_rate=Decimal("20"),
+    ))
+    await db_session.commit()
+    assert (await svc.scan(db_session, [product.id]))["created"] == 1
+    [n] = await _autos(db_session, product)
+    # Only Perakende has a price for it: nobody else is told.
+    assert (n.category, n.target_groups) == ("new_product", ["RETAIL"])
+
+
+async def test_a_new_foreign_priced_product_waits_for_the_rate(db_session, segments, shop, fixed_rates):
+    rates, fixed_rates["rates"] = fixed_rates["rates"], None
+    product, _ = await _product(db_session, segments, {SegmentType.RETAIL: "2.60"}, currency="EUR")
+    await svc.scan(db_session, [product.id])
+    assert await _autos(db_session, product) == []
+    fixed_rates["rates"] = rates
+    await svc.scan(db_session, [product.id])
+    assert await _news(db_session, product) == [("new_product", "draft")]
+
+
+async def test_a_hidden_product_is_new_the_day_it_is_published(db_session, segments, shop):
+    product, _ = await _product(db_session, segments, ALL_PRICES)
+    await _publish_product(db_session, product, False)
+    assert (await svc.scan(db_session))["created"] == 0
+    assert await _watch(db_session, product) is None
+    await _publish_product(db_session, product, True)
+    await svc.scan(db_session)
+    assert await _news(db_session, product) == [("new_product", "draft")]
+    # Taken down and put back: known by now.
+    await _publish_product(db_session, product, False)
+    await svc.scan(db_session)
+    await _publish_product(db_session, product, True)
+    await svc.scan(db_session, now=NOW + timedelta(days=9))
+    assert await _news(db_session, product) == [("new_product", "draft")]
+
+
+async def test_the_new_product_switch(client, db_session, segments, admin_user, shop):
+    assert (await _settings(client, admin_user, new_products=False))["new_products"] is False
+    off, _ = await _product(db_session, segments, ALL_PRICES)
+    off_empty, off_variant = await _product(db_session, segments, ALL_PRICES, qty=0)
+    later, later_variant = await _product(db_session, segments, ALL_PRICES, qty=0)
+    ids = [off.id, off_empty.id, later.id]
+    assert (await svc.scan(db_session, ids))["created"] == 0
+    # Its first stock while switched off: not "Tekrar Stokta" either.
+    await _set_stock(db_session, off_variant, 5)
+    assert (await svc.scan(db_session, ids))["created"] == 0
+
+    # A page that does not know the switch saves the rest and leaves it alone.
+    assert (await _settings(client, admin_user, mode="publish"))["new_products"] is False
+    assert (await _settings(client, admin_user, new_products=True))["new_products"] is True
+
+    # Switched on: nothing of the meantime is announced, what is not on sale yet will be.
+    assert (await svc.scan(db_session, ids))["created"] == 0
+    await _set_stock(db_session, later_variant, 2)
+    fresh, _ = await _product(db_session, segments, ALL_PRICES)
+    assert (await svc.scan(db_session, [*ids, fresh.id]))["created"] == 2
+    assert [await _news(db_session, p) for p in (off, off_empty)] == [[], []]
+    assert [await _news(db_session, p) for p in (later, fresh)] == [[("new_product", "draft")]] * 2
+
+
+async def test_the_switch_leaves_the_other_triggers_alone(client, db_session, segments, admin_user):
+    dropped, dropped_variant = await _product(db_session, segments, ALL_PRICES)
+    back, back_variant = await _product(db_session, segments, ALL_PRICES, qty=0)
+    await _known(db_session, dropped, back)
+    await _settings(client, admin_user, new_products=False)
+    await _set_price(db_session, segments, dropped_variant, SegmentType.RETAIL, "1500")
+    await _set_stock(db_session, back_variant, 3)
+    await svc.scan(db_session, [dropped.id, back.id])
+    assert await _news(db_session, dropped) == [("price_drop", "draft")]
+    assert await _news(db_session, back) == [("back_in_stock", "draft")]
+
+
+async def test_a_new_product_stands_alone_for_24_hours(client, db_session, segments, admin_user, shop):
+    product, variant = await _product(db_session, segments, ALL_PRICES)
+    turned_down, other_variant = await _product(db_session, segments, ALL_PRICES)
+    ids = [product.id, turned_down.id]
+    await svc.scan(db_session, ids)
+    [n] = await _autos(db_session, turned_down)
+    await client.post("/api/v1/admin/notifications/reject", headers=auth_header(admin_user), json={"ids": [n.id]})
+
+    # The price is corrected the same day: one draft stays one draft …
+    for v in (variant, other_variant):
+        await _set_price(db_session, segments, v, SegmentType.RETAIL, "1500")
+    await svc.scan(db_session, ids)
+    assert await _news(db_session, product) == [("new_product", "draft")]
+    # … but one that was turned down holds nothing back, and never returns.
+    assert await _news(db_session, turned_down) == [("new_product", "archived"), ("price_drop", "draft")]
+
+    # The day after, a drop is news again, measured from the corrected price.
+    await _set_price(db_session, segments, variant, SegmentType.RETAIL, "1200")
+    await svc.scan(db_session, ids, now=NOW + timedelta(hours=25))
+    [_, drop] = await _autos(db_session, product)
+    assert (drop.category, drop.old_price, drop.new_price) == ("price_drop", Decimal("1500.00"), Decimal("1200.00"))
+
+
+async def test_new_products_count_towards_the_bulk_limit(client, db_session, segments, admin_user, shop):
+    await _settings(client, admin_user, mode="publish")
+    known, variant = await _product(db_session, segments, {SegmentType.RETAIL: "1000"})
+    await _known(db_session, known)
+    made = [(await _product(db_session, segments, ALL_PRICES))[0] for _ in range(svc.BULK_LIMIT)]
+    await _set_price(db_session, segments, variant, SegmentType.RETAIL, "800")
+    result = await svc.scan(db_session, [known.id, *[p.id for p in made]])
+    assert (result["bulk"], result["created"]) == (True, svc.BULK_LIMIT + 1)
+    # The price drop of the same scan waits for approval with them.
+    assert await _news(db_session, known) == [("price_drop", "draft")]
+
+
+async def test_a_draft_is_edited_before_it_is_approved(client, db_session, segments, admin_user, shop):
+    h = auth_header(admin_user)
+    product, _ = await _product(db_session, segments, ALL_PRICES)
+    await svc.scan(db_session, [product.id])
+    [n] = await _autos(db_session, product)
+    edited = await client.put(f"/api/v1/admin/notifications/{n.id}", headers=h, json={
+        "title": "Kafelere yeni ürün", "body": "Kendi metnimiz.", "category": "new_product",
+        "target_groups": ["CAFE", "WHOLESALE"], "product_id": str(product.id), "valid_days": 14,
+    })
+    assert edited.status_code == 200
+    data = edited.json()
+    assert (data["title"], data["body"], data["target_groups"]) == ("Kafelere yeni ürün", "Kendi metnimiz.", ["CAFE", "WHOLESALE"])
+    # Still the automatic draft in the queue, still leading to the product.
+    assert (data["status"], data["source"], data["cta_url"]) == ("draft", "auto_new_product", f"/product/{product.slug}")
+
+    await client.post("/api/v1/admin/notifications/publish", headers=h, json={"ids": [n.id]})
+    cafe, retail = [await _user(db_session, segments, c) for c in (SegmentType.CAFE, SegmentType.RETAIL)]
+    [seen] = (await client.get("/api/v1/notifications", headers=auth_header(cafe))).json()["items"]
+    assert seen["title"] == "Kafelere yeni ürün"
+    assert (await client.get("/api/v1/notifications", headers=auth_header(retail))).json()["items"] == []
+
+
+async def test_one_written_by_hand_is_not_repeated(client, db_session, segments, admin_user, shop):
+    product, _ = await _product(db_session, segments, ALL_PRICES)
+    r = await client.post("/api/v1/admin/notifications?publish=true", headers=auth_header(admin_user), json={
+        "title": "Yeni geldi", "category": "new_product", "target_groups": ["ALL"], "product_id": str(product.id),
+    })
+    assert r.status_code == 201
+    assert (await svc.scan(db_session, [product.id]))["created"] == 0
+    assert await _news(db_session, product) == [("new_product", "published")]
+
+
+async def test_herbal_products_take_part_in_the_other_triggers_too(db_session, segments):
+    herbal = await _category(db_session, "Bitkisel Ürünler")
+    dropped, dropped_variant = await _product(db_session, segments, ALL_PRICES)
+    back, back_variant = await _product(db_session, segments, ALL_PRICES, qty=0)
+    for product in (dropped, back):
+        await _put_in(db_session, product, herbal)
+    await _known(db_session, dropped, back)
+    await _set_price(db_session, segments, dropped_variant, SegmentType.RETAIL, "1600")
+    await _set_stock(db_session, back_variant, 6)
+    await svc.scan(db_session, [dropped.id, back.id])
+    assert await _news(db_session, dropped) == [("price_drop", "draft")]
+    assert await _news(db_session, back) == [("back_in_stock", "draft")]
