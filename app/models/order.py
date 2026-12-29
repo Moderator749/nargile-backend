@@ -260,6 +260,12 @@ class Order(Base):
     # Null only on orders placed before the gate existed; no order can be
     # placed without them now.
     agreements_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When the buyer confirmed the "Ön Bilgilendirme Formu" — the seller, the
+    # goods, the total, the carriage and the right of withdrawal, shown before
+    # paying (Mesafeli Sözleşmeler Yönetmeliği md. 5–7). Null on a request, on
+    # orders from before the form existed (December 2026) and on one placed from
+    # a page opened before it.
+    preliminary_info_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # When an admin approved / marked it paid (loyalty is granted then).
     paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

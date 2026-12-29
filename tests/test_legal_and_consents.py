@@ -11,6 +11,9 @@ and the address it is registered at, kept on the order as its own snapshot so
 the delivery address is free to be somewhere else entirely.
 """
 
+import hashlib
+import html
+import re
 import uuid
 from decimal import Decimal
 
@@ -113,6 +116,41 @@ async def test_the_storefront_can_read_the_texts_without_a_login(client: AsyncCl
     assert all(d["body"] for d in docs)
 
 
+# The details the storefront fills in from saas_frontend/src/lib/company.ts.
+MARKS = {
+    "[Firma unvanı]", "[Vergi dairesi]", "[Vergi no]", "[Meslek odası]", "[KEP]", "[Adres]", "[Telefon]", "[E-posta]",
+}
+
+
+@pytest.mark.parametrize("key", ["PRIVACY", "DISTANCE_SALES", "TERMS", "COOKIES"])
+async def test_every_text_names_the_seller_in_full(key: str):
+    """Each carries all eight official details, as marks the storefront knows and
+    nothing else in brackets: an unknown mark would reach the customer as it is."""
+    assert set(re.findall(r"\[[^\]]+\]", DEFAULT_LEGAL[key][1])) == MARKS
+
+
+async def test_the_cookie_policy_says_which_tools_measure_the_visit():
+    policy = DEFAULT_LEGAL["COOKIES"][1]
+    for named in ("Google Analytics 4 (GA4)", "Microsoft Clarity", "_ga", "_clck", "_clsk", "Çerez Tercihleri"):
+        assert named in policy, named
+    # What it said while both tools were running.
+    assert "analiz amaçlı çerez kullanmaz" not in policy
+
+
+# SHA-256 of the agreement's text, line by line. saas_frontend's contract.test.mjs
+# holds the same one for the page /bilgi/mesafeli-satis-sozlesmesi.
+AGREEMENT_DIGEST = "24c2054755ef649e04d095ee818c009e82294521c72cc4c632f47dfce2bd36a5"
+
+
+async def test_checkout_shows_the_agreement_the_site_publishes():
+    """One agreement: what a buyer accepts in the cart is what the site's own page
+    says. Changing it here means changing saas_frontend/src/lib/content/contract.ts,
+    and then both digests."""
+    body = DEFAULT_LEGAL["DISTANCE_SALES"][1]
+    lines = [html.unescape(line) for line in re.split(r"<[^>]+>", body) if line]
+    assert hashlib.sha256("\n".join(lines).encode()).hexdigest() == AGREEMENT_DIGEST
+
+
 async def test_an_admin_edit_is_what_the_next_buyer_reads(client: AsyncClient, admin_user: User):
     resp = await client.put(
         "/api/v1/admin/settings/legal/TERMS",
@@ -194,6 +232,40 @@ async def test_an_accepted_order_records_when(
     )
     assert placed.status_code == 201, placed.text
     assert placed.json()["agreements_accepted_at"] is not None
+    assert placed.json()["preliminary_info_accepted_at"] is not None
+
+
+async def test_an_order_without_the_pre_contract_form_is_refused(
+    client: AsyncClient, db_session: AsyncSession, segments
+):
+    """Both agreements ticked and the form not: no contract is made (Mesafeli
+    Sözleşmeler Yönetmeliği md. 7)."""
+    user = await _buyer(db_session, segments)
+    variant = await _variant(db_session, segments)
+    resp = await client.post(
+        "/api/v1/orders/checkout",
+        headers=auth_header(user),
+        json=_body(variant, **{**CONSENTS, "preliminary_info_accepted": False}),
+    )
+    assert resp.status_code == 422, resp.text
+    assert "Ön Bilgilendirme" in resp.json()["detail"]
+
+
+async def test_a_page_opened_before_the_form_can_still_order(
+    client: AsyncClient, db_session: AsyncSession, segments
+):
+    """A release must not strand a buyer already at checkout: their page knows
+    nothing of the form, and the order says so by having no date for it."""
+    user = await _buyer(db_session, segments)
+    variant = await _variant(db_session, segments)
+    placed = await client.post(
+        "/api/v1/orders/checkout",
+        headers=auth_header(user),
+        json=_body(variant, distance_sales_accepted=True, terms_accepted=True),
+    )
+    assert placed.status_code == 201, placed.text
+    assert placed.json()["agreements_accepted_at"] is not None
+    assert placed.json()["preliminary_info_accepted_at"] is None
 
 
 async def test_looking_at_the_price_asks_for_nothing(

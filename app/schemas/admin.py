@@ -257,6 +257,7 @@ class AdminOrderListItem(BaseModel):
     customer_segment: SegmentType = SegmentType.RETAIL
     transport_mode: TransportMode | None = None
     agreements_accepted_at: datetime | None = None
+    preliminary_info_accepted_at: datetime | None = None
     paid_at: datetime | None = None
     cancelled_at: datetime | None = None
     cancel_reason: str | None = None

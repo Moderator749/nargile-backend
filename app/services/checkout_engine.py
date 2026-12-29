@@ -619,6 +619,7 @@ class CheckoutEngine:
         transport_mode: TransportMode | None = None,
         distance_sales_accepted: bool = False,
         terms_accepted: bool = False,
+        preliminary_info_accepted: bool | None = None,
     ) -> Order:
         """Execute the full checkout: calculate, create order, deduct inventory.
 
@@ -657,6 +658,10 @@ class CheckoutEngine:
         are not optional: an order is a contract, and this is where the shop
         records that both were accepted. A price preview never comes through
         here, so nothing is asked of a customer who is only looking.
+
+        `preliminary_info_accepted` is the "Ön Bilgilendirme Formu", which the
+        checkout confirms in one box with the agreement. None is a page opened
+        before the form existed: its order is taken, with no date for the form.
         """
         # An export request and a paid order are different things, and neither
         # may be submitted as the other.
@@ -670,6 +675,8 @@ class CheckoutEngine:
                 raise ValueError("Mesafeli Satış Sözleşmesi'ni onaylamanız gerekiyor")
             if not terms_accepted:
                 raise ValueError("Şartlar ve Kurallar Sözleşmesi'ni onaylamanız gerekiyor")
+            if preliminary_info_accepted is False:
+                raise ValueError("Ön Bilgilendirme Formu'nu onaylamanız gerekiyor")
         if quote:
             if transport_mode is None:
                 raise ValueError("Please choose a transport type for your order request")
@@ -771,6 +778,9 @@ class CheckoutEngine:
                 datetime.now(timezone.utc)
                 if distance_sales_accepted and terms_accepted
                 else None
+            ),
+            preliminary_info_accepted_at=(
+                datetime.now(timezone.utc) if preliminary_info_accepted and not quote else None
             ),
             items=order_items,
         )

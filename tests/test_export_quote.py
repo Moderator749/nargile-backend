@@ -324,9 +324,11 @@ async def test_a_request_needs_neither_agreement(
     body = _request(variant)
     body["distance_sales_accepted"] = False
     body["terms_accepted"] = False
+    body["preliminary_info_accepted"] = False
     placed = await client.post("/api/v1/orders/checkout", headers=headers, json=body)
     assert placed.status_code == 201, placed.text
     assert placed.json()["agreements_accepted_at"] is None
+    assert placed.json()["preliminary_info_accepted_at"] is None
 
 
 async def test_a_request_needs_no_carriage_consent(

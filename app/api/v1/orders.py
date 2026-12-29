@@ -238,6 +238,7 @@ async def checkout(
             transport_mode=payload.transport_mode,
             distance_sales_accepted=payload.distance_sales_accepted,
             terms_accepted=payload.terms_accepted,
+            preliminary_info_accepted=payload.preliminary_info_accepted,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))

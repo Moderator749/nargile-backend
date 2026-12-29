@@ -89,6 +89,10 @@ class CheckoutRequest(BaseModel):
     # price preview, like `shipping_consent` — the engine is what refuses.
     distance_sales_accepted: bool = False
     terms_accepted: bool = False
+    # The "Ön Bilgilendirme Formu", confirmed with the agreement. Unset by a page
+    # opened before the form existed, whose order still stands; False is a buyer
+    # who has not confirmed it, and is refused.
+    preliminary_info_accepted: bool | None = None
 
     @field_validator("order_note", mode="before")
     @classmethod
@@ -275,6 +279,8 @@ class OrderRead(BaseModel):
     transport_mode: TransportMode | None = None
     # When the two agreements were accepted; no order is placed without them.
     agreements_accepted_at: datetime | None = None
+    # When the "Ön Bilgilendirme Formu" was confirmed.
+    preliminary_info_accepted_at: datetime | None = None
     paid_at: datetime | None = None
     cancelled_at: datetime | None = None
     cancel_reason: str | None = None
