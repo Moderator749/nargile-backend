@@ -325,9 +325,8 @@ async def test_rule_manual_final_prices_pass_through_and_are_validated(client: A
 
 SUPPLY_ROUTES = [
     ("GET", "/supply", None), ("GET", "/supply/orders", None), ("GET", "/supply/orders/3", None),
-    ("PUT", "/supply/channels", {"channels": [{"id": 1, "name": "Adalya", "brand_ids": [1]}]}),
-    ("PUT", "/supply/drafts/1", {"items": [{"aroma_id": 7, "boxes_25g": 1}]}),
-    ("POST", "/supply/orders", {"channel_id": 1, "items": [{"aroma_id": 7, "boxes_25g": 1}]}),
+    ("PUT", "/supply/draft", {"items": [{"aroma_id": 7, "boxes_25g": 1}]}),
+    ("POST", "/supply/orders", {"items": [{"aroma_id": 7, "boxes_25g": 1}]}),
 ]
 
 
@@ -342,18 +341,14 @@ async def test_supply_is_admin_only(client: AsyncClient, customer_user: User, ki
 async def test_supply_is_proxied(client: AsyncClient, admin_user: User, kiosk):
     h = auth_header(admin_user)
     items = [{"aroma_id": 7, "boxes_25g": 0, "boxes_50g": 3, "boxes_250g": 1, "row_note": "kapalı koli"}]
-    r = await client.put(f"{URL}/supply/drafts/2", json={"note": "Perşembe", "items": items, "base": 1766900000}, headers=h)
+    r = await client.put(f"{URL}/supply/draft", json={"note": "Perşembe", "items": items, "base": 1766900000}, headers=h)
     assert r.status_code == 200 and r.json()["echo"] == {"note": "Perşembe", "items": items, "base": 1766900000}
-    assert (kiosk[-1].method, kiosk[-1].url.path) == ("PUT", "/api/admin/supply/drafts/2")
+    assert (kiosk[-1].method, kiosk[-1].url.path) == ("PUT", "/api/admin/supply/draft")
 
-    r = await client.post(f"{URL}/supply/orders", json={"channel_id": 2, "items": [{"aroma_id": 7, "boxes_250g": 4}]}, headers=h)
-    assert r.json()["echo"] == {"channel_id": 2, "note": "", "base": None,
+    r = await client.post(f"{URL}/supply/orders", json={"items": [{"aroma_id": 7, "boxes_250g": 4}]}, headers=h)
+    assert r.json()["echo"] == {"note": "", "base": None,
                                 "items": [{"aroma_id": 7, "boxes_25g": 0, "boxes_50g": 0, "boxes_250g": 4, "row_note": ""}]}
     assert (kiosk[-1].method, kiosk[-1].url.path) == ("POST", "/api/admin/supply/orders")
-
-    channels = {"channels": [{"id": 1, "name": "Adalya", "brand_ids": [1]}, {"id": None, "name": "Yeni", "brand_ids": []}], "remove": [2]}
-    r = await client.put(f"{URL}/supply/channels", json=channels, headers=h)
-    assert r.json()["echo"] == channels and kiosk[-1].url.path == "/api/admin/supply/channels"
 
     for path, sent in (("/supply", "/api/admin/supply"), ("/supply/orders/3", "/api/admin/supply/orders/3"),
                        ("/supply/orders?offset=20&limit=50", "/api/admin/supply/orders?offset=20&limit=50")):
@@ -363,7 +358,7 @@ async def test_supply_is_proxied(client: AsyncClient, admin_user: User, kiosk):
 
 
 async def test_supply_conflict_reaches_the_panel(client: AsyncClient, admin_user: User, kiosk):
-    r = await client.put(f"{URL}/supply/drafts/2", json={"items": [], "base": 1}, headers=auth_header(admin_user))
+    r = await client.put(f"{URL}/supply/draft", json={"items": [], "base": 1}, headers=auth_header(admin_user))
     assert r.status_code == 409 and r.json()["detail"] == {"error": "draft_changed", "draft": None}
 
 
@@ -373,7 +368,7 @@ async def test_supply_conflict_reaches_the_panel(client: AsyncClient, admin_user
 async def test_supply_takes_whole_boxes_and_no_price_field(client: AsyncClient, admin_user: User, kiosk, item):
     h = auth_header(admin_user)
     body = {"items": [{"aroma_id": 7, **item}]}
-    assert (await client.put(f"{URL}/supply/drafts/1", json=body, headers=h)).status_code == 422
-    assert (await client.post(f"{URL}/supply/orders", json={"channel_id": 1, **body}, headers=h)).status_code == 422
-    assert (await client.post(f"{URL}/supply/orders", json={"channel_id": 1, "items": [], "total": 5}, headers=h)).status_code == 422
+    assert (await client.put(f"{URL}/supply/draft", json=body, headers=h)).status_code == 422
+    assert (await client.post(f"{URL}/supply/orders", json=body, headers=h)).status_code == 422
+    assert (await client.post(f"{URL}/supply/orders", json={"items": [], "total": 5}, headers=h)).status_code == 422
     assert kiosk == []

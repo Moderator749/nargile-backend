@@ -26,10 +26,10 @@ panel never sees the token, and a panel admin needs no second password.
 
 "Tedarik Listesi" — supply lists in whole boxes, with no price anywhere:
 
-- ``GET  /admin/aroma-kiosk/supply``: channels (which brands are ordered together), drafts.
-- ``PUT  /admin/aroma-kiosk/supply/channels``: names, order and brands of every channel.
-- ``PUT  /admin/aroma-kiosk/supply/drafts/{channel}``: a channel's one draft.
-- ``POST /admin/aroma-kiosk/supply/orders``: number a list (``TDR-…``) and close it.
+- ``GET  /admin/aroma-kiosk/supply``: the one draft, every brand in it; each brand's last list.
+- ``PUT  /admin/aroma-kiosk/supply/draft``: save that draft.
+- ``POST /admin/aroma-kiosk/supply/orders``: number the brands sent as one list (``TDR-…``);
+  they leave the draft.
 - ``GET  /admin/aroma-kiosk/supply/orders`` and ``…/orders/{id}``: past lists.
 """
 
@@ -279,7 +279,7 @@ async def save_batch(body: BatchIn) -> Any:
 # ── Tedarik Listesi: supply lists in boxes ──────────────────────────────────
 #
 # No price field exists here and an unknown one is refused, so none can pass. The
-# kiosk checks the rest (which brands a channel has, price wording in the notes).
+# kiosk checks the rest (the aromas, price wording in the notes).
 
 Id = Annotated[int, Field(strict=True, ge=1)]
 Boxes = Annotated[int, Field(strict=True, ge=0, le=999)]     # whole boxes: -1, 2.5, 2.0 and "2" are refused, not rounded
@@ -303,42 +303,18 @@ class SupplyList(BaseModel):
     base: int | None = None                # the draft the admin was editing; the kiosk answers 409 if it changed since
 
 
-class SupplyOrder(SupplyList):
-    channel_id: Id
-
-
-class SupplyChannel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: Id | None = None                   # None = a new channel
-    name: str = Field(min_length=1, max_length=40)
-    brand_ids: list[Id] = Field(default_factory=list, max_length=200)
-
-
-class SupplyChannels(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    channels: list[SupplyChannel] = Field(max_length=50)
-    remove: list[Id] = Field(default_factory=list, max_length=50)
-
-
 @router.get("/supply")
 async def supply() -> Any:
     return await _call("GET", "/supply")
 
 
-@router.put("/supply/channels")
-async def supply_channels(body: SupplyChannels) -> Any:
-    return await _call("PUT", "/supply/channels", body.model_dump())
-
-
-@router.put("/supply/drafts/{channel_id}")
-async def supply_draft(channel_id: int, body: SupplyList) -> Any:
-    return await _call("PUT", f"/supply/drafts/{channel_id}", body.model_dump())
+@router.put("/supply/draft")
+async def supply_draft(body: SupplyList) -> Any:
+    return await _call("PUT", "/supply/draft", body.model_dump())
 
 
 @router.post("/supply/orders")
-async def supply_finalize(body: SupplyOrder) -> Any:
+async def supply_finalize(body: SupplyList) -> Any:
     return await _call("POST", "/supply/orders", body.model_dump())
 
 
