@@ -14,11 +14,11 @@ The automatic triggers (`scan`, every 5 minutes) compare each product on the
 storefront with what they last saw of it (`notification_watch`):
 
 - its lowest price per group, as the storefront charges it (TRY, else USD,
-  else EUR, in TL at the day's TCMB rate), fell by at least the panel's
-  threshold (default 5 %) — measured in the price's own currency, so a move of
-  the exchange rate alone is never a price drop — → "Fiyat Düştü", old → new
-  TL price (both at today's rate), for that group;
-  groups that fell by the same amounts share one notification;
+  else EUR, in TL at the day's TCMB rate), is not what it was, however small
+  the difference — in the price's own currency, so a move of the exchange rate
+  alone is never a price change — → "Fiyat Düştü" or "Fiyat Güncellendi" (a
+  rise), old → new TL price (both at today's rate), for that group;
+  groups that moved by the same amounts share one notification;
 - no colour in stock before, one now → "Tekrar Stokta", for everyone;
 - on the storefront for the first time → "Yeni Ürün", for the groups it is
   priced for, as soon as it is both priced and in stock. Until then it is kept
@@ -26,17 +26,19 @@ storefront with what they last saw of it (`notification_watch`):
 
 Every product on the storefront takes part, whatever its category.
 
-A rise (a routine price increase) is only remembered, never announced. In
-"Onay kuyruğu" mode (the default) they arrive as drafts for the panel to
-approve; in "Anında yayınla" they publish at once — except "Yeni Ürün", which
-always waits for approval (an old product put back on the storefront for the
-first time since the watch began looks the same), and which the panel can switch
-off: new products are then only remembered. The very first scan of all, with
-nothing remembered yet, finds the shop as it is; no product is new to it.
+In "Onay kuyruğu" mode (the default) they arrive as drafts for the panel to
+approve; "Anında yayınla" publishes "Tekrar Stokta" at once. A price change and
+a "Yeni Ürün" always wait for approval: the first because every kuruş makes one,
+the second because an old product put back on the storefront for the first time
+since the watch began looks the same. The panel can switch "Yeni Ürün" off: new
+products are then only remembered. The very first scan of all, with nothing
+remembered yet, finds the shop as it is; no product is new to it.
 
 Anti-spam: one automatic notification per product, category and group within 24
-hours — a later drop updates the draft still waiting, and is dropped when the
-earlier one is already out or was turned down; a product's "Yeni Ürün" stands
+hours: one that is out, or was turned down, holds back another of its kind. A
+price draft still waiting, however long, is brought up to date instead: from
+the price it started at to today's, a drop or a rise as that now is, and gone
+when the price is back where it was. A product's "Yeni Ürün" stands
 alone for its 24 hours, without a price or stock notification beside it; and
 more than `BULK_LIMIT` changes in one scan (a bulk repricing) always wait for
 approval, whatever the mode.
@@ -60,10 +62,12 @@ from app.models.customer_notification import (
     AUTO_BACK_IN_STOCK,
     AUTO_NEW_PRODUCT,
     AUTO_PRICE_DROP,
+    AUTO_PRICE_RISE,
     BACK_IN_STOCK,
     DRAFT,
     NEW_PRODUCT,
     PRICE_DROP,
+    PRICE_RISE,
     PUBLISHED,
     CustomerNotification,
     CustomerNotificationRead,
@@ -90,8 +94,9 @@ DEDUP_WINDOW = timedelta(hours=24)
 
 MODE_KEY = "notify_auto_mode"
 MODE_QUEUE, MODE_PUBLISH = "queue", "publish"
-MIN_DROP_KEY = "notify_price_drop_min_pct"
-MIN_DROP_DEFAULT = Decimal("5")
+#: The threshold there used to be ("notify_price_drop_min_pct"): no longer read,
+#: only answered to a panel page from before, which will not save without one.
+RETIRED_MIN_DROP = Decimal("5")
 #: "Yeni ürün bildirimi", on unless the panel has switched it off.
 NEW_PRODUCTS_KEY = "notify_new_products"
 ON, OFF = "on", "off"
@@ -112,26 +117,18 @@ def _now() -> datetime:
 
 async def auto_settings(db: AsyncSession) -> dict:
     mode = await read_setting(db, MODE_KEY)
-    raw = await read_setting(db, MIN_DROP_KEY)
-    try:
-        pct = Decimal(raw) if raw is not None else MIN_DROP_DEFAULT
-    except InvalidOperation:
-        pct = MIN_DROP_DEFAULT
-    if not (Decimal("0.5") <= pct <= Decimal("90")):
-        pct = MIN_DROP_DEFAULT
     return {
         "mode": MODE_PUBLISH if mode == MODE_PUBLISH else MODE_QUEUE,
-        "min_drop_pct": pct,
+        "min_drop_pct": RETIRED_MIN_DROP,
         "new_products": await read_setting(db, NEW_PRODUCTS_KEY) != OFF,
     }
 
 
 async def save_auto_settings(
-    db: AsyncSession, mode: str, min_drop_pct: Decimal, admin_id=None, new_products: bool | None = None
+    db: AsyncSession, mode: str, admin_id=None, new_products: bool | None = None
 ) -> None:
     """`new_products` None: left as it is (a panel page older than the switch)."""
     await save_setting(db, MODE_KEY, mode, admin_id)
-    await save_setting(db, MIN_DROP_KEY, str(min_drop_pct.quantize(Decimal("0.1"))), admin_id)
     if new_products is not None:
         await save_setting(db, NEW_PRODUCTS_KEY, ON if new_products else OFF, admin_id)
 
@@ -259,18 +256,42 @@ def tl(amount: Decimal) -> str:
     return s.replace(",", "§").replace(".", ",").replace("§", ".")
 
 
+def tl2(amount: Decimal) -> str:
+    """1850 → "1.850,00"."""
+    return f"{amount:,.2f}".replace(",", "§").replace(".", ",").replace("§", ".")
+
+
 def _groups_label(groups: list[str]) -> str:
     return ", ".join(GROUP_LABELS.get(g, g) for g in groups)
 
 
-def _price_drop_text(name: str, groups: list[str], old: Decimal, new: Decimal) -> tuple[str, str]:
-    pct = int(((old - new) / old * 100).to_integral_value())
-    title = f"Fiyat düştü: {name}"[:120]
-    body = (
-        f"{name} {_groups_label(groups)} fiyatı {tl(old)} ₺ yerine artık {tl(new)} ₺ "
-        f"(%{pct} avantaj, KDV dahil)."
+def _write_price_move(n: CustomerNotification, product: Product, groups: list[str], old: Decimal, new: Decimal) -> None:
+    """The draft's prices, kind and words, in the three languages. A rise is
+    said to be one: no "indirim", no "avantaj". The Turkish names the group, for
+    the panel; a customer reads only their own."""
+    drop = new < old
+    n.old_price, n.new_price, n.target_groups = old, new, groups
+    n.category, n.source = (PRICE_DROP, AUTO_PRICE_DROP) if drop else (PRICE_RISE, AUTO_PRICE_RISE)
+    name, group = product.name, _groups_label(groups)
+    n.title = f"{'Fiyat düştü' if drop else 'Fiyat güncellendi'}: {name}"[:120]
+    n.body = (
+        f"{name} {group} fiyatı {tl(old)} ₺ yerine artık {tl(new)} ₺ (KDV dahil)."
+        if drop
+        else f"{name} {group} fiyatı {tl(old)} ₺ iken {tl(new)} ₺ olarak güncellendi (KDV dahil)."
     )
-    return title, body
+    # As the card under the text writes them, on every language's page.
+    was, now = f"{tl2(old)} TL", f"{tl2(new)} TL"
+    en, ar = (((product.translations or {}).get(lang) or {}).get("name") or name for lang in ("en", "ar"))
+    n.translations = {
+        "en": {
+            "title": f"{'Price reduced' if drop else 'Price updated'}: {en}"[:120],
+            "body": f"The price of {en} {'is now ' + now + ' instead of ' + was if drop else 'has been updated from ' + was + ' to ' + now} (VAT included).",
+        },
+        "ar": {
+            "title": f"{'انخفض السعر' if drop else 'تم تحديث السعر'}: {ar}"[:120],
+            "body": f"{'انخفض سعر' if drop else 'تم تحديث سعر'} {ar} من {was} إلى {now} (شامل الضريبة).",
+        },
+    }
 
 
 def _stock_text(name: str) -> tuple[str, str]:
@@ -397,35 +418,35 @@ async def _current_state(db: AsyncSession, product_ids: list[uuid.UUID] | None) 
     return state, rates
 
 
-def _drop(old: Seen, new: Seen, group: str, rates: Rates | None, min_pct: Decimal) -> tuple[Decimal, Decimal] | None:
-    """(old TL, new TL) when this is a price drop worth announcing, else None.
+def _move(old: Seen, new: Seen, group: str, rates: Rates | None) -> tuple[Decimal, Decimal] | None:
+    """(old TL, new TL) when the price changed, either way, else None.
 
-    In the same currency the price as entered is compared — so a lira that
-    strengthens against the euro is never a "price drop" — and the old price is
-    put in TL at today's rate, beside the new one, so the anchor is honest. A
-    change of currency compares the TL figures themselves."""
-    if old.cur == new.cur:
-        if old.src <= 0 or new.src >= old.src or (old.src - new.src) / old.src * 100 < min_pct:
-            return None
-        if new.cur == CurrencyType.TRY.value:
-            return old.src, new.src
-        old_tl = to_try(old.src, old.cur, rates, retail=group == SegmentType.RETAIL.value)
-        if old_tl is None or old_tl <= new.tl:
-            return None
-        return old_tl, new.tl
-    if old.tl <= 0 or new.tl >= old.tl or (old.tl - new.tl) / old.tl * 100 < min_pct:
+    In the same currency the price as entered is compared — so the exchange
+    rate is never a "price change" — and the old price is put in TL at today's
+    rate, beside the new one, so the anchor is honest. A change of currency
+    compares the TL figures themselves. No change the customer can see (the
+    same whole lira) is none."""
+    if old.cur != new.cur:
+        before, after = old.tl, new.tl
+    elif old.src == new.src:
         return None
-    return old.tl, new.tl
+    elif new.cur == CurrencyType.TRY.value:
+        before, after = old.src, new.src
+    else:
+        before, after = to_try(old.src, old.cur, rates, retail=group == SegmentType.RETAIL.value), new.tl
+    if before is None or before <= 0 or after <= 0 or before == after:
+        return None
+    return before, after
 
 
-async def _recent_auto(db: AsyncSession, product_id: uuid.UUID, category: str, now: datetime):
+async def _recent_back_in_stock(db: AsyncSession, product_id: uuid.UUID, now: datetime):
     return (
         await db.scalars(
             select(CustomerNotification)
             .where(
                 CustomerNotification.product_id == product_id,
-                CustomerNotification.category == category,
-                CustomerNotification.source.in_((AUTO_PRICE_DROP, AUTO_BACK_IN_STOCK)),
+                CustomerNotification.category == BACK_IN_STOCK,
+                CustomerNotification.source == AUTO_BACK_IN_STOCK,
                 CustomerNotification.created_at > now - DEDUP_WINDOW,
             )
             .order_by(CustomerNotification.created_at.desc())
@@ -437,43 +458,91 @@ def _new_auto(**fields) -> CustomerNotification:
     return CustomerNotification(status=DRAFT, cta_label=PRODUCT_CTA, valid_days=DEFAULT_VALID_DAYS, **fields)
 
 
-async def _emit_price_drop(db, product, drops: list[tuple[str, Decimal, Decimal]], mode: str, now: datetime) -> tuple[int, int]:
-    """`drops` = [(group, old, new)]. Returns (created, updated)."""
-    created = updated = 0
-    recent = await _recent_auto(db, product.id, PRICE_DROP, now)
-    remaining: list[tuple[str, Decimal, Decimal]] = []
-    for group, old, new in drops:
-        earlier = next((n for n in recent if group in n.target_groups), None)
-        if earlier is None:
-            remaining.append((group, old, new))
-        elif earlier.status == DRAFT and not earlier.rejected:
-            # Still waiting: the newer, lower price replaces its anchor's end.
-            if earlier.new_price is None or new < earlier.new_price:
-                earlier.new_price = new
-                start = earlier.old_price if earlier.old_price is not None else old
-                earlier.title, earlier.body = _price_drop_text(product.name, list(earlier.target_groups), start, new)
-                updated += 1
-        # Already out (or turned down) within 24 h: nothing more today.
-    # Groups that fell by the same amounts share one notification.
-    by_move: dict[tuple[Decimal, Decimal], list[str]] = {}
-    for group, old, new in remaining:
-        by_move.setdefault((old, new), []).append(group)
-    for (old, new), groups in by_move.items():
-        groups = [g for g in GROUPS if g in groups]
-        title, body = _price_drop_text(product.name, groups, old, new)
-        n = _new_auto(
-            title=title, body=body, category=PRICE_DROP, source=AUTO_PRICE_DROP, target_groups=groups,
-            product_id=product.id, cta_url=f"/product/{product.slug}", old_price=old, new_price=new,
+def _covered(n: CustomerNotification) -> list[str]:
+    return list(GROUPS) if ALL in n.target_groups else list(n.target_groups)
+
+
+def _start(draft: CustomerNotification, old: Decimal) -> Decimal:
+    """Where a waiting draft's price began, at today's rate. `old` is the price
+    it ended at, as today's rate has it: a foreign price waiting since another
+    bulletin moves its start along by the same share."""
+    if draft.old_price is None or draft.new_price is None or draft.new_price == old:
+        return draft.old_price if draft.old_price is not None else old
+    return (draft.old_price * old / draft.new_price).quantize(Decimal("0.01"))
+
+
+async def _emit_price_moves(db, product, moves: list[tuple[str, Decimal, Decimal]], now: datetime) -> tuple[int, int]:
+    """`moves` = [(group, old, new)]. Always drafts. Returns (created, updated);
+    a draft taken back because the price is where it began counts as updated."""
+    N = CustomerNotification
+    rows = (
+        await db.scalars(
+            select(N)
+            .where(
+                N.product_id == product.id,
+                N.source.in_((AUTO_PRICE_DROP, AUTO_PRICE_RISE)),
+                or_(N.status == DRAFT, N.created_at > now - DEDUP_WINDOW),
+            )
+            .order_by(N.created_at.desc(), N.id.desc())
         )
-        if mode == MODE_PUBLISH:
-            publish(n, now)
+    ).all()
+    waiting = [n for n in rows if n.status == DRAFT and not n.rejected]
+    settled = [n for n in rows if n not in waiting]
+
+    def held(group: str, old: Decimal, new: Decimal) -> bool:
+        """Nothing changed, or one of this kind is out (or was turned down) within 24 hours."""
+        kind = PRICE_DROP if new < old else PRICE_RISE
+        return new == old or any(n.category == kind and group in _covered(n) for n in settled)
+
+    created = updated = 0
+
+    def add(groups: list[str], old: Decimal, new: Decimal, since: datetime) -> None:
+        nonlocal created
+        n = _new_auto(product_id=product.id, cta_url=f"/product/{product.slug}", created_at=since)
+        _write_price_move(n, product, groups, old, new)
         db.add(n)
         created += 1
+
+    fresh: dict[tuple[Decimal, Decimal], list[str]] = {}
+    changed: dict[int, dict[str, tuple[Decimal, Decimal]]] = {}
+    for group, old, new in sorted(moves, key=lambda m: GROUPS.index(m[0])):
+        draft = next((n for n in waiting if group in _covered(n)), None)
+        if draft is not None:
+            start = _start(draft, old)
+            # Whole lira rounded on two bulletins: a lira apart is where it began.
+            back = start != draft.old_price and draft.old_price is not None and abs(start - new) <= 1
+            changed.setdefault(draft.id, {})[group] = (new if back else start, new)
+        elif not held(group, old, new):
+            fresh.setdefault((old, new), []).append(group)
+
+    for draft in waiting:
+        if draft.id not in changed:
+            continue
+        parts: dict[tuple[Decimal, Decimal], list[str]] = {}
+        for group, (old, new) in changed[draft.id].items():
+            if not held(group, old, new):
+                parts.setdefault((old, new), []).append(group)
+        updated += 1
+        # Groups whose price did not move this time keep the draft as it is.
+        rest = [g for g in _covered(draft) if g not in changed[draft.id]]
+        if rest and draft.old_price is not None and draft.new_price is not None:
+            _write_price_move(draft, product, rest, draft.old_price, draft.new_price)
+        elif rest:
+            draft.target_groups = rest  # its prices were taken off by hand
+        elif parts:
+            (old, new), groups = parts.popitem()
+            _write_price_move(draft, product, groups, old, new)
+        else:
+            await db.delete(draft)
+        for (old, new), groups in parts.items():
+            add(groups, old, new, draft.created_at)
+    for (old, new), groups in fresh.items():
+        add(groups, old, new, now)
     return created, updated
 
 
 async def _emit_back_in_stock(db, product, mode: str, now: datetime) -> int:
-    if await _recent_auto(db, product.id, BACK_IN_STOCK, now):
+    if await _recent_back_in_stock(db, product.id, now):
         return 0
     title, body = _stock_text(product.name)
     n = _new_auto(
@@ -514,7 +583,7 @@ async def scan(db: AsyncSession, product_ids: list[uuid.UUID] | None = None, now
     if not await db.scalar(text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _SCAN_LOCK}):
         return {"skipped": True, "created": 0, "updated": 0, "seen": 0, "bulk": False}
     settings_ = await auto_settings(db)
-    mode, min_pct, announce_new = settings_["mode"], settings_["min_drop_pct"], settings_["new_products"]
+    mode, announce_new = settings_["mode"], settings_["new_products"]
     state, rates = await _current_state(db, product_ids)
     if not state:
         await db.commit()
@@ -570,21 +639,21 @@ async def scan(db: AsyncSession, product_ids: list[uuid.UUID] | None = None, now
                 if announce_new:
                     new_events.append((pid, [g for g in GROUPS if g in current.prices]))
         elif pid not in just_announced:
-            drops = []
+            moves = []
             prices = {} if current.unpriced else current.prices
             for group, new in prices.items():
                 old = Seen.parse(w.prices.get(group))
                 if old is None:
                     continue  # this group's first sight
-                moved = _drop(old, new, group, rates, min_pct)
+                moved = _move(old, new, group, rates)
                 if moved is not None:
-                    drops.append((group, *moved))
-            if drops:
-                price_events.append((pid, drops))
+                    moves.append((group, *moved))
+            if moves:
+                price_events.append((pid, moves))
             if current.in_stock and not w.in_stock:
                 stock_events.append(pid)
         if not current.unpriced and w.prices != stored:
-            # Rises, the day's rate and small moves alike: remembered, never announced.
+            # The day's rate too: remembered, never announced.
             w.prices = stored
         if w.in_stock != current.in_stock:
             w.in_stock = current.in_stock
@@ -595,8 +664,8 @@ async def scan(db: AsyncSession, product_ids: list[uuid.UUID] | None = None, now
     changes = len(price_events) + len(stock_events) + len(new_events)
     bulk = changes > BULK_LIMIT
     emit_mode = MODE_QUEUE if bulk else mode
-    for pid, drops in price_events:
-        c, u = await _emit_price_drop(db, await product_of(pid), drops, emit_mode, now)
+    for pid, moves in price_events:
+        c, u = await _emit_price_moves(db, await product_of(pid), moves, now)
         created += c
         updated += u
     for pid in stock_events:

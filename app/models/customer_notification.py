@@ -6,7 +6,7 @@ groups — the customer segments (RETAIL / CAFE / WHOLESALE / DEALER), or "ALL"
 account in `customer_notification_reads`; nothing is copied per recipient.
 
 Two sources: the admin's own ("manual"), and the automatic triggers of
-`app.services.customer_notifications` ("auto_price_drop", "auto_back_in_stock",
+`app.services.customer_notifications` ("auto_price_drop", "auto_price_rise", "auto_back_in_stock",
 "auto_new_product"), which compare the catalogue with `notification_watch`, the
 last prices and stock state they saw.
 
@@ -39,14 +39,15 @@ from app.core.database import Base
 # Categories, as stored.
 PRICE_DROP, BACK_IN_STOCK, VIP_OFFER, ANNOUNCEMENT = "price_drop", "back_in_stock", "vip_offer", "announcement"
 NEW_PRODUCT = "new_product"
-CATEGORIES = (PRICE_DROP, BACK_IN_STOCK, NEW_PRODUCT, VIP_OFFER, ANNOUNCEMENT)
+PRICE_RISE = "price_rise"  # "Fiyat Güncellendi"
+CATEGORIES = (PRICE_DROP, PRICE_RISE, BACK_IN_STOCK, NEW_PRODUCT, VIP_OFFER, ANNOUNCEMENT)
 # Statuses.
 DRAFT, PUBLISHED, ARCHIVED = "draft", "published", "archived"
 STATUSES = (DRAFT, PUBLISHED, ARCHIVED)
 # Sources.
 MANUAL, AUTO_PRICE_DROP, AUTO_BACK_IN_STOCK = "manual", "auto_price_drop", "auto_back_in_stock"
-AUTO_NEW_PRODUCT = "auto_new_product"
-SOURCES = (MANUAL, AUTO_PRICE_DROP, AUTO_BACK_IN_STOCK, AUTO_NEW_PRODUCT)
+AUTO_NEW_PRODUCT, AUTO_PRICE_RISE = "auto_new_product", "auto_price_rise"
+SOURCES = (MANUAL, AUTO_PRICE_DROP, AUTO_PRICE_RISE, AUTO_BACK_IN_STOCK, AUTO_NEW_PRODUCT)
 #: Every group at once.
 ALL = "ALL"
 
@@ -65,6 +66,9 @@ class CustomerNotification(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     title: Mapped[str] = mapped_column(String(120), nullable=False)
     body: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # {"en": {"title", "body"}, "ar": {…}}: an automatic price notification's text
+    # for the English and Arabic pages. None: shown there as written above.
+    translations: Mapped[dict | None] = mapped_column(JSONB)
     category: Mapped[str] = mapped_column(String(20), nullable=False)
     # ["ALL"] or segment codes (["CAFE", "WHOLESALE"]).
     target_groups: Mapped[list[str]] = mapped_column(ARRAY(String(12)), nullable=False)

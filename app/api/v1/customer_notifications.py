@@ -115,6 +115,11 @@ async def _get(db: AsyncSession, notification_id: int) -> CustomerNotification:
 async def _apply(db: AsyncSession, n: CustomerNotification, body: NotificationWrite) -> None:
     if body.product_id is not None and await db.get(Product, body.product_id) is None:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Ürün bulunamadı")
+    # New Turkish words without new translations: the old ones no longer say the same.
+    if body.translations is not None:
+        n.translations = body.translations.model_dump(exclude_none=True) or None
+    elif (n.title, n.body) != (body.title, body.body):
+        n.translations = None
     for field in ("title", "body", "category", "target_groups", "product_id", "cta_label", "old_price", "new_price", "valid_days"):
         setattr(n, field, getattr(body, field))
     # A product without a typed link goes to the product's page.
@@ -290,7 +295,7 @@ async def admin_settings(_: User = Depends(get_current_admin_user), db: AsyncSes
 
 @admin.put("/settings", response_model=AutoSettings)
 async def admin_save_settings(body: AutoSettings, me: User = Depends(get_current_admin_user), db: AsyncSession = Depends(get_db)):
-    await svc.save_auto_settings(db, body.mode, body.min_drop_pct, me.id, new_products=body.new_products)
+    await svc.save_auto_settings(db, body.mode, me.id, new_products=body.new_products)
     await db.commit()
     return AutoSettings(**await svc.auto_settings(db))
 

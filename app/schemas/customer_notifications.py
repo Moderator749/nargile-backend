@@ -10,7 +10,19 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.models.customer_notification import ALL
 from app.services.customer_notifications import GROUPS, MAX_VALID_DAYS
 
-Category = Literal["price_drop", "back_in_stock", "new_product", "vip_offer", "announcement"]
+Category = Literal["price_drop", "price_rise", "back_in_stock", "new_product", "vip_offer", "announcement"]
+
+
+class NotificationText(BaseModel):
+    title: str = Field(min_length=2, max_length=120)
+    body: str = Field(default="", max_length=600)
+
+
+class NotificationTexts(BaseModel):
+    """The text for the English and Arabic pages; a missing one shows the Turkish."""
+
+    en: NotificationText | None = None
+    ar: NotificationText | None = None
 
 
 class NotificationRead(BaseModel):
@@ -21,6 +33,7 @@ class NotificationRead(BaseModel):
     id: int
     title: str
     body: str
+    translations: NotificationTexts | None = None
     category: str
     product_id: uuid.UUID | None
     cta_label: str | None
@@ -46,6 +59,8 @@ class NotificationWrite(BaseModel):
 
     title: str = Field(min_length=2, max_length=120)
     body: str = Field(default="", max_length=600)
+    #: Left out: kept while the Turkish text is unchanged, dropped once it is.
+    translations: NotificationTexts | None = None
     category: Category
     target_groups: list[str] = Field(min_length=1, max_length=5)
     product_id: uuid.UUID | None = None
@@ -91,7 +106,12 @@ class NotificationWrite(BaseModel):
     def _prices(self):
         if (self.old_price is None) != (self.new_price is None):
             raise ValueError("Eski ve yeni fiyat birlikte girilmeli")
-        if self.old_price is not None and self.new_price >= self.old_price:
+        if self.old_price is None:
+            return self
+        if self.category == "price_rise":
+            if self.new_price <= self.old_price:
+                raise ValueError("“Fiyat Güncellendi” bildiriminde yeni fiyat eski fiyattan yüksek olmalı")
+        elif self.new_price >= self.old_price:
             raise ValueError("Yeni fiyat eski fiyattan düşük olmalı")
         return self
 
@@ -120,7 +140,9 @@ class AdminNotificationList(BaseModel):
 
 class AutoSettings(BaseModel):
     mode: Literal["queue", "publish"]
-    min_drop_pct: Decimal = Field(ge=Decimal("0.5"), le=Decimal("90"))
+    #: Retired: every price change is a draft now. Still answered, and ignored in
+    #: a save, for a panel page that was open before the release.
+    min_drop_pct: Decimal | None = None
     #: "Yeni Ürün" drafts, on or off. Left out of a save, it stays as it was.
     new_products: bool | None = None
 
