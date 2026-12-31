@@ -14,6 +14,9 @@ class WalletLot(BaseModel):
     remaining: int
     earned_at: datetime
     expires_at: datetime | None
+    # Campaign points: which campaign, and the least cart they are spent on.
+    campaign_code: str | None = None
+    min_cart: Decimal = Decimal("0")
 
 
 class WalletEntry(BaseModel):
@@ -28,6 +31,7 @@ class WalletEntry(BaseModel):
     expires_at: datetime | None
     # Spending on an order that was later cancelled: the points came back.
     void: bool = False
+    campaign_code: str | None = None
 
 
 class MilestoneRead(BaseModel):
@@ -48,6 +52,9 @@ class MilestoneRead(BaseModel):
 
 class WalletRead(BaseModel):
     balance: int
+    # Of the balance, what has no least cart ("Limitsiz Puan"); the rest is
+    # campaign points, whose lots say on what terms.
+    standard_balance: int = 0
     expiring_soon: int
     # The program's switch and a point's worth in TRY, so the wallet can say
     # what the balance is worth — and say nothing about earning while it is off.

@@ -92,6 +92,23 @@ class CustomerProfileRead(BaseModel):
     contact_name: str | None = None
 
 
+class CampaignGift(BaseModel):
+    """A points campaign as it stands to one customer."""
+
+    code: str
+    name: str
+    points: int
+    min_cart: Decimal
+    # When an admin may give it: from `starts_at` up to, and not including, `ends_at`.
+    starts_at: datetime
+    ends_at: datetime
+    open: bool
+    # When this account was given it; None = not yet.
+    granted_at: datetime | None = None
+    # The admin who gave it; None = it came with the sign-up.
+    granted_by: str | None = None
+
+
 class AdminCustomerDetail(BaseModel):
     """One customer in full: who they are, who to invoice, where, what they have
     bought, and which price list they are on."""
@@ -122,6 +139,8 @@ class AdminCustomerDetail(BaseModel):
     # and their history (when there is one from before) read-only.
     loyalty_eligible: bool = True
     loyalty_history: bool = False
+    # "Yılbaşı 2027 (+200 SP Tanımla)": the button's state.
+    new_year_gift: CampaignGift | None = None
     profile: CustomerProfileRead | None
     addresses: list[CustomerAddressRead]
     # Their standing Kafe/Toptan/Bayi request, if they made one from their

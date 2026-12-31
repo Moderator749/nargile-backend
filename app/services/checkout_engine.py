@@ -100,8 +100,8 @@ from app.services.store_parameters import (
 )
 from app.services.exchange_rates import Rates, RatesUnavailable, cached_rates, get_rates
 from app.services.flash_sales import discounted_price, live_flash_sales
-from app.services.loyalty_service import get_user_loyalty_balance
-from app.services.wallet import net_paid, points_for
+from app.services import point_campaigns
+from app.services.wallet import Wallet, get_wallet, net_paid, points_for
 from app.services.pricing_engine import calculate_line_total, pick_price_row, to_try
 from app.services import havale
 from app.services.havale import HAVALE_SWITCH  # noqa: F401 (re-exported)
@@ -110,6 +110,11 @@ from app.services.tier_access import RESTRICTED_MESSAGE, hidden_product_ids, res
 # ── Constants ────────────────────────────────────────────────────────────────
 
 LOYALTY_OFF = "Sultan Puan programı şu anda kapalı; puan kullanılamıyor"
+#: A campaign's points asked for under a phone number that has spent them already.
+CAMPAIGN_PHONE_USED = (
+    "Kampanya puanı bu telefon numarasıyla başka bir hesapta kullanılmış; "
+    "her telefon numarası için bir kez kullanılabilir"
+)
 
 #: The "%50 Kuralı": the products under it must be MORE than this share of the
 #: cart (by line totals) before their "Adet şartı" counts.
@@ -392,6 +397,24 @@ class ShippingQuote:
 # ── Cart calculation result ──────────────────────────────────────────────────
 
 @dataclass
+class CampaignPoints:
+    """The campaign points in the buyer's wallet, as this cart stands to them."""
+
+    code: str
+    points: int
+    min_cart: Decimal
+    expires_at: datetime | None
+    # What the cart is short of `min_cart`; 0 = open.
+    missing: Decimal
+    # Spent already under this phone number, on another account.
+    phone_used: bool = False
+
+    @property
+    def usable(self) -> bool:
+        return self.missing <= 0 and not self.phone_used
+
+
+@dataclass
 class CartResult:
     items: list[ResolvedCartItem]
     subtotal: Decimal
@@ -421,6 +444,12 @@ class CartResult:
     # ciro and havale discounts.
     points_base: Decimal = Decimal("0.00")
     points_spend_cap: Decimal = Decimal("0.00")
+    # What this cart may spend of the balance (campaign points only from their
+    # least cart up), how the points it does spend are drawn, and the campaign
+    # points themselves. Not looked up (None) for an account without the program.
+    points_usable: int | None = None
+    points_parts: list[tuple[str | None, int]] = field(default_factory=list)
+    campaign_points: list[CampaignPoints] = field(default_factory=list)
 
 
 # ── Engine ───────────────────────────────────────────────────────────────────
@@ -438,8 +467,19 @@ class CheckoutEngine:
         payment_method: PaymentMethod,
         points_to_redeem: int = 0,
         shipping_method: ShippingMethod = ShippingMethod.YURTICI_DOOR,
+        *,
+        wallet: Wallet | None = None,
+        phones: Iterable[str | None] = (),
+        preview: bool = False,
     ) -> CartResult:
-        """Resolve raw cart items into a full calculation with all business rules."""
+        """Resolve raw cart items into a full calculation with all business rules.
+
+        `wallet` is the buyer's, when the caller has read it already. `phones`
+        are the order's own numbers, beside the account's: campaign points are
+        spent once per number. A `preview` holds the points asked for to what
+        the cart may spend, and says so (`points_usable`), so taking a line out
+        of the cart never leaves it without a price; an order is refused instead.
+        """
         segment_code = user.segment.code if user.segment else None
         if shipping_method not in shipping_methods_for(user.account_type):
             raise ValueError("Bu kargo seçeneği hesabınız için geçerli değil")
@@ -530,23 +570,44 @@ class CheckoutEngine:
             subtotal - volume_amount - discount_amount,
         )
 
+        # Campaign points open at their least cart, which is judged on the goods
+        # alone (the subtotal: before discounts, carriage never in it).
+        campaign_points: list[CampaignPoints] = []
+        points_usable: int | None = None
+        if loyalty and params.loyalty.enabled:
+            wallet = wallet or await get_wallet(self._db, user.id, point_campaigns.clock())
+            balance = wallet.balance
+            keys = point_campaigns.phone_keys(user.phone, *phones)
+            for lot in wallet.campaign_lots:
+                used = await point_campaigns.spent_elsewhere(self._db, user.id, keys, lot.campaign_code)
+                campaign_points.append(CampaignPoints(
+                    code=lot.campaign_code, points=lot.remaining, min_cart=lot.min_cart, expires_at=lot.expires_at,
+                    missing=max(lot.min_cart - subtotal, Decimal("0.00")), phone_used=used,
+                ))
+                if used:
+                    wallet = wallet.without_campaign(lot.campaign_code)
+            points_usable = wallet.spendable(subtotal)
+
         # Points redemption: validate and cap
         points_discount = Decimal("0.00")
+        points_parts: list[tuple[str | None, int]] = []
         actual_redeemed = 0
         if points_to_redeem > 0:
             if not loyalty:
                 raise ValueError(LOYALTY_OFF_FOR_B2B)
             if not params.loyalty.enabled:
                 raise ValueError(LOYALTY_OFF)
-            balance = await get_user_loyalty_balance(self._db, user.id)
             if points_to_redeem > balance:
                 raise ValueError(
                     f"Yetersiz Sultan Puan: {points_to_redeem} puan kullanmak istediniz, "
                     f"bakiyeniz {balance} puan"
                 )
+            if points_to_redeem > points_usable and not preview:
+                raise ValueError(self._campaign_refusal(campaign_points, points_usable))
             points_discount, actual_redeemed = self.redeem_points(
-                points_to_redeem, spend_cap, params.loyalty
+                min(points_to_redeem, points_usable), spend_cap, params.loyalty
             )
+            points_parts = wallet.allocate(actual_redeemed, subtotal)
 
         net_total = (
             subtotal + shipping.cost - volume_amount - discount_amount - points_discount
@@ -590,6 +651,21 @@ class CheckoutEngine:
             volume_base=volume_base,
             points_base=points_base,
             points_spend_cap=max(spend_cap, Decimal("0.00")),
+            points_usable=points_usable,
+            points_parts=points_parts,
+            campaign_points=campaign_points,
+        )
+
+    @staticmethod
+    def _campaign_refusal(campaigns: list[CampaignPoints], usable: int) -> str:
+        """Why an order may not spend the campaign points it asked for."""
+        left = f"Bu siparişte en fazla {usable} puan kullanabilirsiniz."
+        if any(c.phone_used for c in campaigns):
+            return f"{CAMPAIGN_PHONE_USED}. {left}"
+        locked = next(c for c in campaigns if not c.usable)
+        return (
+            f"Kampanya puanı {try_amount(locked.min_cart)} TL ve üzeri ürün tutarında kullanılabilir; "
+            f"sepetinize {try_amount(locked.missing)} TL daha ürün eklemeniz gerekiyor. {left}"
         )
 
     async def execute_checkout(
@@ -687,8 +763,11 @@ class CheckoutEngine:
             if transport_mode is not None:
                 raise ValueError("Taşıma tipi yalnızca yurt dışı siparişlerinde seçilir")
 
+        # The numbers this order is placed under, for a campaign's once-a-number rule.
+        phones = [(shipping_address or {}).get("phone")]
+        phone_keys = point_campaigns.phone_keys(user.phone, *phones)
         cart = await self.resolve_cart(
-            user, variant_quantities, payment_method, points_to_redeem, shipping_method
+            user, variant_quantities, payment_method, points_to_redeem, shipping_method, phones=phones
         )
         consent_at: datetime | None = None
         # Who pays the carriage is part of the quote, not a box to tick before
@@ -787,14 +866,19 @@ class CheckoutEngine:
         self._db.add(order)
         await self._db.flush()
 
-        # Write SPENT ledger entry if points were redeemed
-        if cart.points_redeemed > 0:
+        # Write the SPENT ledger entries if points were redeemed: one for the
+        # standard points, one for each campaign's.
+        spent_at = point_campaigns.clock()
+        for code, amount in cart.points_parts:
             self._db.add(LoyaltyLedger(
                 user_id=user.id,
                 order_id=order.id,
-                amount=cart.points_redeemed,
+                amount=amount,
                 transaction_type=TransactionType.SPENT,
                 source=PointSource.CHECKOUT,
+                created_at=spent_at,
+                campaign_code=code,
+                phone_keys=phone_keys if code else None,
             ))
 
         # NOTE: EARNED ledger entries are NOT written here. Sultan Puan is

@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 from decimal import Decimal
 
 from typing import Literal
@@ -112,6 +113,19 @@ class VolumeTier(BaseModel):
     rate: Decimal
 
 
+class CampaignPointsRead(BaseModel):
+    """Campaign points in the wallet, and whether this cart opens them."""
+
+    code: str
+    points: int
+    min_cart: Decimal
+    expires_at: datetime | None
+    # Goods still to add before they may be spent; 0 = the cart is there.
+    missing: Decimal
+    # The account's phone number has spent this campaign's points elsewhere.
+    phone_used: bool = False
+
+
 class CartCalculateResponse(BaseModel):
     subtotal: Decimal
     # Whether this account gets the retail promotions (Sultan Puan, ciro and havale
@@ -135,6 +149,10 @@ class CartCalculateResponse(BaseModel):
     # ciro and havale discounts.
     points_base: Decimal = Decimal("0.00")
     points_spend_cap: Decimal = Decimal("0.00")
+    # How many points of the balance this cart may spend: campaign points count
+    # from their least cart up. None for an account without the program.
+    points_usable: int | None = None
+    campaign_points: list[CampaignPointsRead] = Field(default_factory=list)
     # The next volume tier the cart hasn't reached (for "₺X more for 8%"); None at the top.
     volume_next_tier: VolumeTier | None
     # Bank transfer (havale/EFT) discount: for retail on what's left after the

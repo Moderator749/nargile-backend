@@ -9,7 +9,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import case, delete, func, or_, select, text
+from sqlalchemy import case, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -39,6 +39,7 @@ from app.schemas.admin import SortDirection
 from app.schemas.b2b import B2BApplicationRead, B2BApprove, B2BReject
 from app.schemas.customer import (
     AccountTypeEdit,
+    CampaignGift,
     CustomerDeleted,
     StockExclusion,
     CustomerOrder,
@@ -52,6 +53,7 @@ from app.schemas.customer import (
     SegmentAssign,
 )
 from app.schemas.wallet import BankAccountRead, BankAccountWrite, PointAdjustment, WalletRead
+from app.services import point_campaigns
 from app.services.loyalty_service import get_user_loyalty_balance
 from app.services.perks import LOYALTY_OFF_FOR_B2B, loyalty_for
 from app.services.wallet import POINT_LIFETIME, get_wallet
@@ -223,6 +225,28 @@ async def customer_cities(
     return [city for city in rows.scalars() if city]
 
 
+async def _new_year_gift(db: AsyncSession, user_id: uuid.UUID) -> CampaignGift:
+    campaign = point_campaigns.NEW_YEAR_2027
+    given = (
+        await db.execute(
+            select(LoyaltyLedger.created_at, User.full_name, User.email)
+            .outerjoin(User, LoyaltyLedger.created_by == User.id)
+            .where(
+                LoyaltyLedger.user_id == user_id,
+                LoyaltyLedger.campaign_code == campaign.code,
+                LoyaltyLedger.transaction_type == TransactionType.EARNED,
+            )
+        )
+    ).first()
+    return CampaignGift(
+        code=campaign.code, name=campaign.name, points=campaign.points, min_cart=campaign.min_cart,
+        starts_at=campaign.starts_at, ends_at=campaign.admin_ends_at,
+        open=campaign.is_open_to_admins(point_campaigns.clock()),
+        granted_at=given.created_at if given else None,
+        granted_by=(given.full_name or given.email) if given else None,
+    )
+
+
 async def _detail(db: AsyncSession, user_id: uuid.UUID, viewer: User) -> AdminCustomerDetail:
     """One customer in full — everything sign-up collected, plus what they have
     bought and where they stand on a price list."""
@@ -262,6 +286,7 @@ async def _detail(db: AsyncSession, user_id: uuid.UUID, viewer: User) -> AdminCu
         loyalty_balance=await get_user_loyalty_balance(db, user_id),
         loyalty_eligible=await loyalty_for(db, user),
         loyalty_history=await db.scalar(select(LoyaltyLedger.id).where(LoyaltyLedger.user_id == user_id).limit(1)) is not None,
+        new_year_gift=await _new_year_gift(db, user_id),
         profile=CustomerProfileRead.model_validate(user.profile) if user.profile else None,
         addresses=[CustomerAddressRead.model_validate(a) for a in user.addresses],
         application_status=(
@@ -441,6 +466,8 @@ async def delete_customer(
     user.token_version = (user.token_version or 0) + 1  # every token it had stops working
     user.marketing_email_consent_at = None
     user.marketing_sms_consent_at = None
+    # The ledger stays with the orders; the numbers it kept for a campaign do not.
+    await db.execute(update(LoyaltyLedger).where(LoyaltyLedger.user_id == user_id).values(phone_keys=None))
     await db.commit()
     return CustomerDeleted(mode="anonymized", orders_kept=orders)
 
@@ -500,6 +527,33 @@ async def adjust_points(
     ))
     await db.commit()
     return await wallet_read(db, user_id)
+
+
+@router.post("/customers/{user_id}/new-year-gift", response_model=AdminCustomerDetail)
+async def give_new_year_gift(
+    user_id: uuid.UUID,
+    admin: User = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """"Yılbaşı 2027 (+200 SP Tanımla)": the new members' gift for a customer
+    who already had an account, on the same terms (carts of ₺1,000 and up, one
+    year from now), once, from the campaign's start to the end of the day after it
+    (`admin_ends_at`). The ledger row keeps which admin gave it."""
+    campaign = point_campaigns.NEW_YEAR_2027
+    customer = await _customer(db, user_id, changed_by=admin)
+    if customer.is_guest or not customer.is_active:
+        raise HTTPException(status_code=422, detail="Puan yalnızca etkin bir üye hesabına tanımlanabilir")
+    if not await loyalty_for(db, customer):
+        raise HTTPException(status_code=422, detail=LOYALTY_OFF_FOR_B2B)
+    now = point_campaigns.clock()
+    if now < campaign.starts_at:
+        raise HTTPException(status_code=422, detail="Yılbaşı 2027 kampanyası 1 Ocak 2027 00:00'da başlıyor")
+    if not campaign.is_open_to_admins(now):
+        raise HTTPException(status_code=422, detail="Yılbaşı 2027 puanı için tanımlama süresi 4 Ocak 2027 23:59'da doldu")
+    if not await point_campaigns.grant(db, customer, now, admin_id=admin.id):
+        raise HTTPException(status_code=409, detail="Bu hesaba Yılbaşı 2027 puanı daha önce tanımlanmış")
+    await db.commit()
+    return await _detail(db, user_id, admin)
 
 
 # ── Bank accounts ────────────────────────────────────────────────────────────

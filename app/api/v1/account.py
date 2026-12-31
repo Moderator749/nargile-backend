@@ -40,7 +40,7 @@ from app.schemas.customer import AddressBookEntry, SavedAddress
 from app.schemas.invoice import CorporateInvoiceDetails
 from app.schemas.user import PasswordChange, ProfileUpdate, Token
 from app.schemas.wallet import BankAccountRead, MilestoneRead, WalletEntry, WalletLot, WalletRead
-from app.services import marketing_consent
+from app.services import marketing_consent, point_campaigns
 from app.services.contact_phone import mobile_taken
 from app.services.store_parameters import load_parameters
 from app.services.wallet import get_wallet, milestone_progress
@@ -49,7 +49,7 @@ router = APIRouter(tags=["account"])
 
 
 async def wallet_read(db: AsyncSession, user_id, eligible: bool = True) -> WalletRead:
-    now = datetime.now(timezone.utc)
+    now = point_campaigns.clock()
     wallet = await get_wallet(db, user_id, now)
     loyalty = (await load_parameters(db)).loyalty
     progress = await milestone_progress(db, user_id, loyalty, now)
@@ -70,12 +70,16 @@ async def wallet_read(db: AsyncSession, user_id, eligible: bool = True) -> Walle
 
     return WalletRead(
         balance=wallet.balance,
+        standard_balance=wallet.standard,
         expiring_soon=wallet.expiring_soon,
         enabled=loyalty.enabled,
         eligible=eligible,
         conversion_rate=loyalty.conversion_rate,
         lots=[
-            WalletLot(source=l.source, amount=l.amount, remaining=l.remaining, earned_at=l.created_at, expires_at=l.expires_at)
+            WalletLot(
+                source=l.source, amount=l.amount, remaining=l.remaining, earned_at=l.created_at, expires_at=l.expires_at,
+                campaign_code=l.campaign_code, min_cart=l.min_cart,
+            )
             for l in wallet.lots
         ],
         milestone=MilestoneRead(
@@ -99,6 +103,7 @@ async def wallet_read(db: AsyncSession, user_id, eligible: bool = True) -> Walle
                 order_number=number,
                 expires_at=e.expires_at,
                 void=e.transaction_type == TransactionType.SPENT and status in VOID_STATUSES,
+                campaign_code=e.campaign_code,
             )
             for e, number, status in rows
         ],

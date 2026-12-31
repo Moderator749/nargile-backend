@@ -12,6 +12,12 @@ append-only; the balance is derived by replaying it in order, with spending
 consuming the soonest-expiring points first (FIFO by expiry). A row whose order was
 cancelled is skipped, so points spent on it come back with their original expiry
 and points earned on it (an approved order that was later cancelled) are void.
+
+Campaign points (``app.services.point_campaigns``) are lots with a least cart of
+their own. What is spent of them is written apart from standard points (a SPENT
+row with the campaign's code), so each row draws on its own kind only: spending
+one never moves the other, and a cancelled order gives each back to the lot it
+came from, with that lot's expiry and terms.
 """
 
 import uuid
@@ -84,6 +90,9 @@ class Lot:
     remaining: int
     created_at: datetime
     expires_at: datetime | None
+    # Campaign points only: the campaign, and the least cart they are spent on.
+    campaign_code: str | None = None
+    min_cart: Decimal = ZERO
 
 
 @dataclass
@@ -112,6 +121,37 @@ class Wallet:
     lots: list[Lot] = field(default_factory=list)  # live lots with points left, soonest expiry first
     expiring_soon: int = 0  # points expiring within EXPIRY_WARNING
 
+    @property
+    def standard(self) -> int:
+        """Points with no least cart: Sultan Puan as it has always been."""
+        return sum(lot.remaining for lot in self.lots if lot.campaign_code is None)
+
+    @property
+    def campaign_lots(self) -> list[Lot]:
+        return [lot for lot in self.lots if lot.campaign_code is not None]
+
+    def spendable(self, subtotal: Decimal) -> int:
+        """What a cart with this much goods in it may spend."""
+        return self.standard + sum(lot.remaining for lot in self.campaign_lots if subtotal >= lot.min_cart)
+
+    def allocate(self, points: int, subtotal: Decimal) -> list[tuple[str | None, int]]:
+        """How `points` are drawn for a cart of this subtotal: whatever expires
+        soonest first, standard or campaign, so none runs out while a later one
+        is spent. Campaign points only from their least cart up. (campaign code
+        or None, points) for each kind, one SPENT row's worth."""
+        parts: dict[str | None, int] = {}
+        for lot in self.lots:  # soonest expiry first, those without one last
+            used = min(lot.remaining, points) if subtotal >= lot.min_cart else 0
+            if used:
+                parts[lot.campaign_code] = parts.get(lot.campaign_code, 0) + used
+                points -= used
+        return list(parts.items())
+
+    def without_campaign(self, code: str) -> "Wallet":
+        """The same wallet with that campaign's points out of reach."""
+        lots = [lot for lot in self.lots if lot.campaign_code != code]
+        return Wallet(balance=sum(lot.remaining for lot in lots), lots=lots, expiring_soon=self.expiring_soon)
+
 
 async def get_wallet(db: AsyncSession, user_id: uuid.UUID, now: datetime | None = None) -> Wallet:
     now = now or datetime.now(timezone.utc)
@@ -124,16 +164,22 @@ async def get_wallet(db: AsyncSession, user_id: uuid.UUID, now: datetime | None 
         )
     ).all()
 
-    lots: list[Lot] = []
-    for entry, order_status in rows:
-        at = entry.created_at
-        credit = entry.transaction_type == TransactionType.EARNED or (
+    def is_credit(entry: LoyaltyLedger) -> bool:
+        return entry.transaction_type == TransactionType.EARNED or (
             entry.transaction_type == TransactionType.ADJUSTMENT and entry.amount > 0
         )
-        if credit:
+
+    lots: list[Lot] = []
+    # Of rows with one and the same moment, points given come before points spent.
+    for entry, order_status in sorted(rows, key=lambda row: (row[0].created_at, not is_credit(row[0]))):
+        at = entry.created_at
+        if is_credit(entry):
             if order_status in VOID_STATUSES:
                 continue  # points earned on an order that was later cancelled are void
-            lots.append(Lot(entry.id, entry.source, entry.amount, entry.amount, at, entry.expires_at))
+            lots.append(Lot(
+                entry.id, entry.source, entry.amount, entry.amount, at, entry.expires_at,
+                entry.campaign_code, entry.min_cart,
+            ))
             continue
         if entry.transaction_type == TransactionType.SPENT:
             if order_status in VOID_STATUSES:
@@ -143,10 +189,18 @@ async def get_wallet(db: AsyncSession, user_id: uuid.UUID, now: datetime | None 
             debit = -entry.amount
         else:
             continue  # EXPIRED rows are informational; expiry is derived
-        # Spend the soonest-expiring points that were still valid at that moment.
+        # Spend the soonest-expiring points that were still valid at that moment:
+        # of the row's own kind, except that a removal by an admin goes on to
+        # campaign points once the standard ones are gone.
+        removal = entry.transaction_type == TransactionType.ADJUSTMENT
         for lot in sorted(
-            (lot for lot in lots if lot.remaining > 0 and (lot.expires_at is None or lot.expires_at > at)),
-            key=lambda lot: (lot.expires_at is None, lot.expires_at or at),
+            (
+                lot for lot in lots
+                if lot.remaining > 0
+                and (lot.expires_at is None or lot.expires_at > at)
+                and (removal or lot.campaign_code == entry.campaign_code)
+            ),
+            key=lambda lot: (lot.campaign_code != entry.campaign_code, lot.expires_at is None, lot.expires_at or at),
         ):
             used = min(lot.remaining, debit)
             lot.remaining -= used

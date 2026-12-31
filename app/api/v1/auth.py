@@ -3,12 +3,13 @@ import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
+from app.api.v1.payments import client_ip
 from app.core.database import get_db
 from app.core.security import (
     NO_PASSWORD,
@@ -32,7 +33,10 @@ from app.schemas.registration import RegistrationCreate
 from app.schemas.user import GuestClaim, GuestStart, LoginRequest, Token, UserMe, UserRead
 from app.services.b2b_intake import application_for
 from app.services.loyalty_service import get_user_loyalty_balance
+from app.services import point_campaigns
 from app.services.marketing_consent import prompt_due
+from app.services.perks import loyalty_perks
+from app.services.store_parameters import load_parameters
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -62,10 +66,45 @@ def _profile(user_id: uuid.UUID, payload: RegistrationCreate) -> CustomerProfile
     )
 
 
+# New accounts per client address per window, so a script cannot open them by
+# the hundred for a campaign's points. Roomy on purpose: a mobile operator puts
+# many phones behind one address. In-process, like the login count below.
+SIGN_UPS, SIGN_UP_WINDOW = 20, 10 * 60
+_sign_ups: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _limit_sign_ups(request: Request) -> None:
+    now = time.monotonic()
+    # Addresses whose window has passed are dropped, so the table stays small.
+    if len(_sign_ups) > 5000:
+        for address in [a for a, seen in _sign_ups.items() if not seen or now - seen[-1] > SIGN_UP_WINDOW]:
+            del _sign_ups[address]
+    hits = _sign_ups[client_ip(request) or "?"]
+    while hits and now - hits[0] > SIGN_UP_WINDOW:
+        hits.popleft()
+    if len(hits) >= SIGN_UPS:
+        raise HTTPException(
+            status_code=429, detail="Kısa sürede çok fazla üyelik denemesi yapıldı. Lütfen 10 dakika sonra tekrar deneyin."
+        )
+    hits.append(now)
+
+
+async def _welcome_points(db: AsyncSession, user: User) -> None:
+    """The Yılbaşı 2027 gift for an account that has just come to be, while the
+    campaign is open. Every new account trades at Perakende; an export one has
+    no Sultan Puan to spend. Not committed: it stands or falls with the account."""
+    now = point_campaigns.clock()
+    if not point_campaigns.NEW_YEAR_2027.is_open(now) or not loyalty_perks(user, SegmentType.RETAIL):
+        return
+    if (await load_parameters(db)).loyalty.enabled:
+        await point_campaigns.grant(db, user, now)
+
+
 @router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
-async def register(payload: RegistrationCreate, db: AsyncSession = Depends(get_db)):
+async def register(payload: RegistrationCreate, request: Request, db: AsyncSession = Depends(get_db)):
     """Create an account of one of the three kinds. See
     :class:`~app.schemas.registration.RegistrationCreate` for what each needs."""
+    _limit_sign_ups(request)
     if await db.scalar(select(User.id).where(func.lower(User.email) == payload.email, User.is_guest.is_(False))):
         raise HTTPException(status_code=409, detail="Email already registered")
     if payload.username and await db.scalar(
@@ -113,6 +152,7 @@ async def register(payload: RegistrationCreate, db: AsyncSession = Depends(get_d
     application = application_for(user.id, payload)
     if application is not None:
         db.add(application)
+    await _welcome_points(db, user)
 
     await db.commit()
     await db.refresh(user)
@@ -228,6 +268,8 @@ async def claim_guest(
     user.is_guest = False
     user.token_version = (user.token_version or 0) + 1
     try:
+        await db.flush()
+        await _welcome_points(db, user)
         await db.commit()
     except IntegrityError:  # an account took the address a moment ago
         await db.rollback()

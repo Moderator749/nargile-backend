@@ -18,13 +18,15 @@ from app.models.bank_account import BankAccount
 from app.models.order import Order, OrderStatus, PaymentMethod
 from app.models.user import SegmentType, User
 from app.api.v1.payments import CARD_OFF
-from app.schemas.cart import CartCalculateResponse, CartItemBreakdown, ShippingBreakdown, VolumeTier
+from app.schemas.cart import CampaignPointsRead, CartCalculateResponse, CartItemBreakdown, ShippingBreakdown, VolumeTier
 from app.schemas.order import CartItemInput, CheckoutRequest, OrderDetailRead, OrderLookup, OrderRead, PaymentInfo, PaymentInfoBank
-from app.services import marketing_consent, order_lifecycle, order_sms, payment_info, sms_settings
+from app.services import marketing_consent, order_lifecycle, order_sms, payment_info, point_campaigns, sms_settings
 from app.services.contact_phone import fill_missing_phone
 from app.services.delivery import check_delivery_address
 from app.services.order_detail import customer_order_detail
 from app.services.checkout_engine import CheckoutEngine, shows_stock_count
+from app.services.perks import loyalty_perks
+from app.services.wallet import get_wallet
 
 logger = logging.getLogger(__name__)
 
@@ -65,11 +67,19 @@ async def calculate_cart(
     variant_quantities = _quantities(payload.items)
 
     engine = CheckoutEngine(db)
+    # Read once for both prices below (card and transfer).
+    wallet = (
+        await get_wallet(db, user.id, point_campaigns.clock())
+        if loyalty_perks(user, user.segment.code if user.segment else None)
+        else None
+    )
     try:
         cart = await engine.resolve_cart(
             user, variant_quantities, payload.payment_method,
             points_to_redeem=payload.points_to_redeem,
             shipping_method=payload.shipping_method,
+            wallet=wallet,
+            preview=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -82,6 +92,8 @@ async def calculate_cart(
                 user, variant_quantities, PaymentMethod.BANK_TRANSFER,
                 points_to_redeem=payload.points_to_redeem,
                 shipping_method=payload.shipping_method,
+                wallet=wallet,
+                preview=True,
             )
         except ValueError:
             transfer = None
@@ -127,6 +139,14 @@ async def calculate_cart(
         volume_base=cart.volume_base,
         points_base=cart.points_base,
         points_spend_cap=cart.points_spend_cap,
+        points_usable=cart.points_usable,
+        campaign_points=[
+            CampaignPointsRead(
+                code=c.code, points=c.points, min_cart=c.min_cart, expires_at=c.expires_at,
+                missing=c.missing, phone_used=c.phone_used,
+            )
+            for c in cart.campaign_points
+        ],
         volume_next_tier=(
             VolumeTier(threshold=next_tier.threshold, rate=next_tier.rate) if next_tier else None
         ),
@@ -188,6 +208,13 @@ async def checkout(
         raise HTTPException(status_code=422, detail=CARD_OFF)
     user = await _with_segment(db, current_user)
     variant_quantities = _quantities(payload.items)
+
+    # Points are spent by one checkout at a time, per account and per phone
+    # number. Before any other lock below, so two of them never wait on each other.
+    if payload.points_to_redeem > 0:
+        await point_campaigns.lock_spending(
+            db, user.id, point_campaigns.phone_keys(user.phone, payload.shipping_address.phone)
+        )
 
     # A card order of theirs still waiting on PayTR's page is one they have
     # left — a reload, the browser's back button, another tab — and this order
