@@ -373,3 +373,23 @@ async def test_cetvel_2_takes_its_erp_row_after_vat_and_shows_vat_included(
     erp = sheet_resp.json()["erp"]
     assert erp["erp_prices"]["TRY"] == {"DEALER": "95.83", "WHOLESALE": "95.83", "CAFE": "110.00", "RETAIL": "115.00"}
     assert [erp[f] for f in ("erp_display_bayi", "erp_display_toptan", "erp_display_kafe", "erp_display_perakende")] == [True] * 4
+
+
+async def test_a_row_keeps_the_rate_it_was_saved_at_until_it_is_saved_again(client: AsyncClient, admin_user: User):
+    """The calculator reopens a row on the day's rate; the row's own stays with it,
+    to be read, and the TL price is worked out again when it is saved over."""
+    h = auth_header(admin_user)
+    for mode, retail in (("EXCL", Decimal("1904.40")), ("INCL", Decimal("1587.00"))):
+        code = _new_code()
+        sheet = _sheet(product_code=code, currency="USD", vat_mode=mode, usd_rate="41.2", eur_rate="48.05")
+        record = (await client.post(f"{BASE}/save", headers=h, json={"sheet": sheet})).json()["record"]
+        listed = next(r for r in (await client.get(f"{BASE}/records", headers=h)).json() if r["id"] == record["id"])
+        assert Decimal(listed["sheet"]["usd_rate"]) == Decimal("41.2")
+        assert Decimal(listed["sheet"]["eur_rate"]) == Decimal("48.05")
+
+        sheet |= {"usd_rate": "44.1234", "eur_rate": "51.6"}
+        again = await client.post(f"{BASE}/save", headers=h, json={"sheet": sheet, "record_id": record["id"]})
+        assert again.status_code == 200, again.text
+        out = again.json()
+        assert out["overwritten"] is True and Decimal(out["record"]["sheet"]["usd_rate"]) == Decimal("44.1234")
+        assert Decimal(out["record"]["sheet"]["try_price"]) == (retail * Decimal("44.1234")).to_integral_value("ROUND_CEILING")
